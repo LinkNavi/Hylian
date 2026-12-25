@@ -169,6 +169,8 @@ typedef struct {
   int param_count;
   int required_count; /* parameters without a default */
   int is_external_decl;
+  int is_extern;   /* written `extern`: checked like any other call */
+  int is_variadic;
 } FuncInfo;
 
 typedef struct {
@@ -500,15 +502,41 @@ static int tc_is_address_type(const Type *t) {
   return t->kind == TYPE_SIMPLE && t->name && (!strcmp(t->name, "usize") || !strcmp(t->name, "isize"));
 }
 
+static int tc_is_fixed_field_type(const Type *t) {
+  return t->kind == TYPE_ARRAY && t->fixed_size > 0;
+}
+
 static void tc_check_const(const ASTNode *at, const char *name) {
   Symbol *s = name ? scope_symbol(name) : NULL;
   if (s && s->is_const) tc_error(at, "cannot assign to const '%s'", name);
+}
+
+/* `*A` is not `*B`; `*void` and raw addresses fit any pointer. */
+static void tc_check_pointer(ASTNode *val, const Type *want, const Type *got) {
+  const char *w = want->elem_types[0].name;
+  if (!w || !strcmp(w, "void") || got->is_fn) return;
+  if (val->type == NODE_LITERAL) {
+    LiteralNode *l = (LiteralNode *)val;
+    if (l->lit_type == LIT_NIL || (l->lit_type == LIT_INT && !strcmp(l->value, "0"))) return;
+  }
+  const char *g = NULL;
+  if ((got->kind == TYPE_RAWPTR || got->kind == TYPE_REF) && got->elem_type_count > 0) g = got->elem_types[0].name;
+  else if (tc_type_cat(got) == TC_CAT_CLASS) g = got->name; /* a struct is passed by address */
+  else if (tc_type_cat(got) == TC_CAT_NUM && !tc_is_address_type(got)) g = tc_type_display(got);
+  else return;
+  if (g && strcmp(g, "void") && strcmp(g, w))
+    tc_error(val, "type mismatch: expected '*%s', got '%s%s'", w,
+             got->kind == TYPE_RAWPTR || got->kind == TYPE_REF ? "*" : "", g);
 }
 
 /* `val` (already inferred) is stored into / passed as a `want`. */
 static void tc_check_value(ASTNode *val, const Type *want) {
   if (!val || !want || want->is_fn) return;
   Type got = val->resolved_type;
+  if (want->kind == TYPE_RAWPTR && want->elem_type_count > 0) {
+    tc_check_pointer(val, want, &got);
+    return;
+  }
   Type w = *want;
   int nullable = w.nullable;
   w.nullable = 0;
@@ -518,6 +546,9 @@ static void tc_check_value(ASTNode *val, const Type *want) {
     if (isnil) { tc_error(val, "cannot use nil as '%s' (declare it '%s?')", tc_type_display(&w), tc_type_display(&w)); return; }
     tc_need_value(val);
   }
+  if (want->kind == TYPE_ARRAY && want->fixed_size == 0 && val->type == NODE_MEMBER_ACCESS &&
+      tc_is_fixed_field_type(&got))
+    tc_error(val, "a fixed array field can't be used as an array<T>; copy its elements");
   if (want->kind == TYPE_ARRAY && want->elem_type_count > 0 && val->type == NODE_ARRAY_LITERAL) {
     ArrayLiteralNode *al = (ArrayLiteralNode *)val;
     for (int i = 0; i < al->elem_count; i++) tc_check_value(al->elements[i], &want->elem_types[0]);
@@ -1360,7 +1391,11 @@ static Type infer_expr(ASTNode *node) {
       const TCExternal *ef = fi ? NULL : ext_find(fc->name, TC_EXT_FUNC);
       if (fi) {
         result = fi->return_type;
-        if (!fi->is_external_decl && !mono_is_generic_func(fc->name) && !strstr(fc->name, "_of_"))
+        if (fi->is_variadic) {
+          if (fc->arg_count < fi->param_count)
+            tc_error(node, "'%s' takes at least %d arguments, but %d given", fc->name, fi->param_count, fc->arg_count);
+          for (int i = 0; i < fi->param_count && i < fc->arg_count; i++) tc_check_value(fc->args[i], &fi->param_types[i]);
+        } else if ((fi->is_extern || !fi->is_external_decl) && !mono_is_generic_func(fc->name) && !strstr(fc->name, "_of_"))
           tc_check_args(node, fc->name, fi->param_types, fi->param_count, fi->required_count, fc->args, fc->arg_count);
         for (int i = 0; i < fc->arg_count && i < fi->param_count; i++) {
           if (fi->param_types[i].is_fn)
@@ -1648,6 +1683,8 @@ static Type infer_expr(ASTNode *node) {
       infer_expr(sl->field_values[i]);
       FieldEntry *fe = field_lookup(sl->class_name, sl->field_names[i]);
       if (fe) tc_check_value(sl->field_values[i], &fe->field_type);
+      if (fe && tc_is_fixed_field_type(&fe->field_type))
+        tc_error(sl->field_values[i], "set the fixed array field '%s' after creating the value", fe->field_name);
     }
     result = make_simple_type(sl->class_name, 0);
     break;
@@ -1745,6 +1782,8 @@ static void infer_stmt(ASTNode *node) {
     Type vt_ = infer_expr(as->value);
     Type *dst = scope_lookup(as->var_name);
     tc_check_const(node, as->var_name);
+    if (dst && tc_is_fixed_field_type(dst) && scope_symbol(as->var_name)->shared && tc_cur_class)
+      tc_error(node, "assign a fixed array field as `self.%s = [...]`", as->var_name);
     if (dst && dst->kind == TYPE_MULTI) node->resolved_type = *dst; /* lower.c boxes the value */
     if (dst) {
       tc_check_fn_assign(node, dst, &vt_);
@@ -1872,6 +1911,8 @@ static void infer_stmt(ASTNode *node) {
   case NODE_FOR_IN: {
     ForInNode *fi = (ForInNode *)node;
     Type coll_type = infer_expr(fi->collection);
+    if (fi->collection->type == NODE_MEMBER_ACCESS && tc_is_fixed_field_type(&coll_type))
+      tc_error(node, "cannot iterate over a fixed array field; index it from 0 to .len");
     Type elem_type = unknown_type();
     if (coll_type.kind == TYPE_ARRAY && coll_type.elem_type_count > 0)
       elem_type = coll_type.elem_types[0];
@@ -1918,7 +1959,17 @@ static void infer_stmt(ASTNode *node) {
     infer_expr(ma->value);
     if (ot.kind == TYPE_SIMPLE && ot.name && ma->member) {
       FieldEntry *fe = field_lookup(ot.name, ma->member);
-      if (fe) { tc_check_private(node, fe); tc_check_value(ma->value, &fe->field_type); }
+      if (fe) {
+        tc_check_private(node, fe);
+        tc_check_value(ma->value, &fe->field_type);
+        if (tc_is_fixed_field_type(&fe->field_type)) {
+          if (ma->value->type != NODE_ARRAY_LITERAL ||
+              ((ArrayLiteralNode *)ma->value)->elem_count > fe->field_type.fixed_size)
+            tc_error(node, "'%s' is a fixed array of %d: assign its elements, or a literal no longer than that",
+                     ma->member, fe->field_type.fixed_size);
+          node->resolved_type = fe->field_type; /* lower.c copies the elements in */
+        }
+      }
     }
     /* assigning to a field that doesn't exist used to warn at lowering and silently drop the store */
     if (ma->object && ot.kind == TYPE_SIMPLE && ot.name && ma->member &&
@@ -2162,6 +2213,8 @@ static void register_func(const char *name, Type return_type, ASTNode **params,
   fi->return_type = return_type;
   fi->param_count = param_count < 16 ? param_count : 16;
   fi->is_external_decl = is_external_decl;
+  fi->is_extern = 0;
+  fi->is_variadic = 0;
   fi->required_count = 0;
   for (int i = 0; i < fi->param_count; i++) {
     if (params && params[i]) {
@@ -2365,7 +2418,9 @@ void typecheck(ProgramNode *program, const char *filename) {
     if (d->type == NODE_FUNC) {
       FuncNode *fn = (FuncNode *)d;
       register_func(fn->name, fn->return_type, fn->params, fn->param_count,
-                    d->from_include && fn->body_count == 0);
+                    fn->is_extern || (d->from_include && fn->body_count == 0));
+      funcs[func_count - 1].is_extern = fn->is_extern;
+      funcs[func_count - 1].is_variadic = fn->is_variadic;
     }
 
     if (d->type == NODE_MODULE) {
@@ -2426,6 +2481,13 @@ void typecheck(ProgramNode *program, const char *filename) {
       infer_function(fn->params, fn->param_count, fn->body, fn->body_count,
                      fn->return_type, NULL);
       tc_check_returns(fn->name, fn->return_type, fn->body, fn->body_count, fn->is_naked);
+      if (fn->is_extern)
+        for (int i = -1; i < fn->param_count; i++) {
+          const Type *t = i < 0 ? &fn->return_type : &((VarDeclNode *)fn->params[i])->var_type;
+          while (t->kind == TYPE_RAWPTR && t->elem_type_count > 0) t = &t->elem_types[0];
+          if (t->kind == TYPE_SIMPLE && t->name && !t->is_fn && !type_name_declared(t->name))
+            tc_error(d, "unknown type '%s' in extern '%s'", t->name, fn->name);
+        }
     }
 
     if (d->type == NODE_CLASS) {

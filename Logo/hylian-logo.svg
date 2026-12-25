@@ -1,0 +1,16 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 600 600" role="img" aria-label="Hylian logo">
+<title>Hylian</title>
+<rect width="600" height="600" rx="56" fill="#1d2220"/>
+<g transform="translate(300 204) rotate(0) translate(10.0 -0.0)">
+<path d="M14.8 14.3 Q-10.0 16.3 -34.8 14.3 Q-16.6 -21.2 5.0 -54.7 Q34.2 -8.2 59.9 40.3 Q-10.0 42.3 -79.9 40.3 Q-39.2 -34.2 5.0 -106.7 Q56.7 -21.2 104.9 66.3 Q-10.0 68.3 -124.9 66.3 Q-78.7 -17.7 -29.0 -99.8" fill="none" stroke="#9fb88c" stroke-width="13" stroke-linecap="round" stroke-linejoin="round"/>
+<path d="M-14.0 -125.7 L-16.3 -87.8 L-45.7 -104.8Z" fill="#9fb88c" stroke="#9fb88c" stroke-width="6" stroke-linejoin="round"/>
+</g>
+<g transform="translate(435 438) rotate(120) translate(10.0 -0.0)">
+<path d="M14.8 14.3 Q-10.0 16.3 -34.8 14.3 Q-16.6 -21.2 5.0 -54.7 Q34.2 -8.2 59.9 40.3 Q-10.0 42.3 -79.9 40.3 Q-39.2 -34.2 5.0 -106.7 Q56.7 -21.2 104.9 66.3 Q-10.0 68.3 -124.9 66.3 Q-78.7 -17.7 -29.0 -99.8" fill="none" stroke="#9fb88c" stroke-width="13" stroke-linecap="round" stroke-linejoin="round"/>
+<path d="M-14.0 -125.7 L-16.3 -87.8 L-45.7 -104.8Z" fill="#9fb88c" stroke="#9fb88c" stroke-width="6" stroke-linejoin="round"/>
+</g>
+<g transform="translate(165 438) rotate(240) translate(10.0 -0.0)">
+<path d="M14.8 14.3 Q-10.0 16.3 -34.8 14.3 Q-16.6 -21.2 5.0 -54.7 Q34.2 -8.2 59.9 40.3 Q-10.0 42.3 -79.9 40.3 Q-39.2 -34.2 5.0 -106.7 Q56.7 -21.2 104.9 66.3 Q-10.0 68.3 -124.9 66.3 Q-78.7 -17.7 -29.0 -99.8" fill="none" stroke="#9fb88c" stroke-width="13" stroke-linecap="round" stroke-linejoin="round"/>
+<path d="M-14.0 -125.7 L-16.3 -87.8 L-45.7 -104.8Z" fill="#9fb88c" stroke="#9fb88c" stroke-width="6" stroke-linejoin="round"/>
+</g>
+</svg>

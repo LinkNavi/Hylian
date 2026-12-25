@@ -66,6 +66,10 @@ static void merge_programs(ProgramNode *dst, ProgramNode *src) {
             dst->includes[dst->include_count++] = src->includes[i];
         }
     }
+    for (int i = 0; i < src->link_count; i++) {
+        dst->links = realloc(dst->links, (dst->link_count + 1) * sizeof(char *));
+        dst->links[dst->link_count++] = src->links[i];
+    }
     for (int i = 0; i < src->cpp_include_count; i++) {
         int dup = 0;
         for (int j = 0; j < dst->cpp_include_count; j++)
@@ -105,6 +109,10 @@ static ProgramNode *compile_file(const char *filepath, const char *src_dir) {
 
     ProgramNode *program = root;
     root = NULL;
+
+    if (program->cpp_include_count > 0)
+        fprintf(stderr, "hylian: warning: %s: `ccpinclude` does nothing; declare C functions with `extern` "
+                        "or use a vendors/*.hyi file\n", filepath);
 
     /* Determine the directory this file lives in — used to resolve its imports */
     char *file_dir = dir_of(filepath);
@@ -160,8 +168,7 @@ static ProgramNode *compile_file(const char *filepath, const char *src_dir) {
             if (!ri.hyi) {
                 fprintf(stderr, "hylian: cannot open vendor interface for '%s' "
                                 "(looked for vendors/<name>/<name>.hyi under the project root)\n", inc);
-                loader_free_resolved(&ri);
-                continue;
+                exit(1);   /* everything it declares would be reported as undefined */
             }
             if (already_visited(ri.hyi)) { loader_free_resolved(&ri); continue; }
             mark_visited(ri.hyi);
@@ -170,8 +177,7 @@ static ProgramNode *compile_file(const char *filepath, const char *src_dir) {
             ProgramNode *dep = parse_hyi_into_program(ri.hyi, &link_lib, &pkg_names, &pkg_count);
             if (!dep) {
                 fprintf(stderr, "hylian: cannot open vendor interface '%s'\n", ri.hyi);
-                loader_free_resolved(&ri);
-                continue;
+                exit(1);
             }
 
             /* Surface the link directive as a synthetic include "link:<lib>"
@@ -315,6 +321,18 @@ int main(int argc, char **argv) {
         return 1;
     }
     ir_module_free(mod);
+    /* the libraries named by `extern link`, for whoever links the object (Zora reads this) */
+    {
+        char path[4096];
+        snprintf(path, sizeof path, "%s.links", output_file);
+        remove(path);
+        FILE *lf = program->link_count ? fopen(path, "w") : NULL;
+        for (int i = 0; lf && i < program->link_count; i++) {
+            fprintf(lf, "%s\n", program->links[i]);
+            printf("Link with -l%s\n", program->links[i]);
+        }
+        if (lf) fclose(lf);
+    }
     printf("Generated %s\n", output_file);
     return 0;
 }

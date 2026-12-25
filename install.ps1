@@ -171,13 +171,17 @@ Download-Component "stdlib" $LatestVersion $StdlibTar
 if ($ChecksumMap["stdlib"]) { Verify-Checksum $StdlibTar $ChecksumMap["stdlib"] }
 Expand-Tarball $StdlibTar $StdlibOut
 
-# Copy runtime tree into $StdDir
-$RuntimeSrc = Join-Path $StdlibOut "runtime"
-if (Test-Path $RuntimeSrc) {
-    Copy-Item "$RuntimeSrc\*" $StdDir -Recurse -Force
+# Copy the stdlib into $StdDir, and the platform objects under it
+$StdSrc = Join-Path $StdlibOut "stdlib"
+if (Test-Path $StdSrc) {
+    Copy-Item "$StdSrc\*" $StdDir -Recurse -Force
+    $PlatformSrc = Join-Path $StdlibOut "runtime\platform"
+    if (Test-Path $PlatformSrc) {
+        Copy-Item "$PlatformSrc\*" (Join-Path $StdDir "platform") -Recurse -Force
+    }
     Write-Ok "stdlib  →  $StdDir"
 } else {
-    Write-Warn "Could not find runtime/ in stdlib tarball."
+    Write-Warn "Could not find stdlib/ in stdlib tarball."
 }
 
 Write-Step "Downloading Linkle"

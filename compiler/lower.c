@@ -207,6 +207,9 @@ static int classify_print_arg(ASTNode *arg) {
 
 
 static int  lower_is_self_field(LowerState *s, const char *name);
+static int  lower_fixed_field(ASTNode *obj, LowerState *s, const char **elem);
+static int  lower_ptr_plus(LowerState *s, int base, int off);
+static int  lower_object_base_ptr(ASTNode *obj, LowerState *s);
 static int  lower_is_value_struct(LowerState *s, const Type *t);
 static void lower_emit_memcpy(LowerState *s, int tdst, int tsrc, int size);
 static int  lower_is_struct_param(LowerState *s, const char *name);
@@ -222,57 +225,7 @@ static void lower_stmts(ASTNode **stmts, int count, LowerState *s);
  * the wrong cumulative offset and end up reading garbage memory.
  */
 static int lower_field_byte_width(LowerState *s, FieldNode *f) {
-    if (!f) return 8;
-    int prim = 8;
-    const char *elem_name = NULL;
-
-    if (f->field_type.kind == TYPE_ARRAY && f->field_type.fixed_size > 0 &&
-        f->field_type.elem_type_count > 0 && f->field_type.elem_types) {
-        elem_name = f->field_type.elem_types[0].name;
-    } else {
-        elem_name = f->field_type.name ? f->field_type.name : "int";
-    }
-
-    if (elem_name) {
-        if      (strcmp(elem_name, "int8")   == 0 || strcmp(elem_name, "uint8")  == 0) prim = 1;
-        else if (strcmp(elem_name, "int16")  == 0 || strcmp(elem_name, "uint16") == 0) prim = 2;
-        else if (strcmp(elem_name, "int32")  == 0 || strcmp(elem_name, "uint32") == 0 ||
-                 strcmp(elem_name, "float32") == 0) prim = 4;
-        /* All other names default to 8 bytes (int, int64, ptr, str, float, ...). */
-
-        /* If the element is itself a class, use the class's full size. */
-        if (s && s->mod) {
-            for (int i = 0; i < s->mod->class_count; i++) {
-                ClassNode *cn = s->mod->classes[i];
-                if (cn && cn->name && strcmp(cn->name, elem_name) == 0) {
-                    /* Match codegen's packing math: non-packed classes round
-                       up to multiple of 16; unions take the max field width.
-                       For nested-field offset purposes we mirror that exactly. */
-                    int sz = 0;
-                    int max_w = 0;
-                    for (int j = 0; j < cn->field_count; j++) {
-                        int w = lower_field_byte_width(s, cn->fields[j]);
-                        if (cn->is_union) { if (w > max_w) max_w = w; }
-                        else { sz += w; }
-                    }
-                    if (cn->is_union) {
-                        sz = max_w ? max_w : 8;
-                        if (sz % 8 != 0) sz += 8 - sz % 8;
-                    } else {
-                        if (sz == 0) sz = 8;
-                        if (!cn->is_packed && sz % 16 != 0)
-                            sz += 16 - sz % 16;
-                    }
-                    prim = sz;
-                    break;
-                }
-            }
-        }
-    }
-
-    if (f->field_type.kind == TYPE_ARRAY && f->field_type.fixed_size > 0)
-        return prim * f->field_type.fixed_size;
-    return prim;
+    return ast_field_byte_width(s->mod->classes, s->mod->class_count, f);
 }
 
 
@@ -346,24 +299,9 @@ static int lower_stack_struct_addrof(ASTNode *node, LowerState *s,
             }
         }
         if (!cls) return -1;
-        /* Walk fields with the correct width helper so nested classes and
-           fixed-size arrays contribute their real size, not 8 bytes. */
-        int foff = -1;
         const char *ftype = NULL;
-        int running = 0;
-        for (int i = 0; i < cls->field_count; i++) {
-            FieldNode *f = cls->fields[i];
-            if (!f) continue;
-            const char *tname = f->field_type.name ? f->field_type.name : "int";
-            int w = lower_field_byte_width(s, f);
-            if (f->name && strcmp(f->name, ma->member) == 0) {
-                /* For union classes all fields are at offset 0 */
-                foff  = cls->is_union ? 0 : running;
-                ftype = tname;
-                break;
-            }
-            if (!cls->is_union) running += w;
-        }
+        int foff = ast_field_offset(s->mod->classes, s->mod->class_count,
+                                    inner_type, ma->member, NULL, &ftype);
         if (foff < 0) return -1;
         *out_byte_offset = inner_offset + foff;
         *out_type_name   = ftype; /* type of the field we just stepped through */
@@ -496,6 +434,29 @@ static int lower_object_base_ptr(ASTNode *obj, LowerState *s) {
    x". Writes through the implicit receiver already worked (NODE_MEMBER_ASSIGN
    handles a NULL object), so only reads were broken — meaning `x = v;` in a
    constructor compiled while `return x;` in a method did not. */
+/* A `T name[N];` field lives inline in its object. If `obj` is one, emit its
+   address and name the element type; otherwise -1. */
+static int lower_fixed_field(ASTNode *obj, LowerState *s, const char **elem) {
+    if (!obj) return -1;
+    const Type *t = &obj->resolved_type;
+    if (t->kind != TYPE_ARRAY || t->fixed_size <= 0 || t->elem_type_count < 1) return -1;
+    ASTNode *base = NULL;
+    const char *cls = NULL, *field = NULL;
+    if (obj->type == NODE_MEMBER_ACCESS) {
+        MemberAccessNode *ma = (MemberAccessNode *)obj;
+        if (!ma->object || ma->object->resolved_type.kind != TYPE_SIMPLE) return -1;
+        base = ma->object; cls = ma->object->resolved_type.name; field = ma->member;
+    } else if (obj->type == NODE_IDENTIFIER && lower_is_self_field(s, ((IdentifierNode *)obj)->name)) {
+        cls = s->class_name; field = ((IdentifierNode *)obj)->name;
+    } else return -1;
+    int width = 0; const char *ftype = NULL;
+    int off = cls ? ast_field_offset(s->mod->classes, s->mod->class_count, cls, field, &width, &ftype) : -1;
+    if (off < 0) return -1;
+    if (elem) *elem = t->elem_types[0].name;
+    int tb = lower_object_base_ptr(base, s);
+    return off > 0 ? lower_ptr_plus(s, tb, off) : tb;
+}
+
 static int lower_is_self_field(LowerState *s, const char *name) {
     if (!s || !s->class_name || !name || !s->mod) return 0;
     /* A local or parameter of the same name shadows the field. */
@@ -566,22 +527,7 @@ static ClassNode *lower_find_class(LowerState *s, const char *name) {
 }
 
 static int lower_class_payload_size(LowerState *s, const char *name) {
-    ClassNode *cn = lower_find_class(s, name);
-    if (!cn) return 8;
-
-    if (cn->is_union) {
-        int max_w = 0;
-        for (int i = 0; i < cn->field_count; i++) {
-            int w = lower_field_byte_width(s, cn->fields[i]);
-            if (w > max_w) max_w = w;
-        }
-        return max_w ? max_w : 8;
-    }
-
-    int sz = 0;
-    for (int i = 0; i < cn->field_count; i++)
-        sz += lower_field_byte_width(s, cn->fields[i]);
-    return sz ? sz : 8;
+    return ast_class_byte_size(s->mod->classes, s->mod->class_count, name);
 }
 
 static const char *lower_int_load_type_for_size(int size) {
@@ -2163,7 +2109,9 @@ static int lower_expr(ASTNode *node, LowerState *s) {
                     }
                     if (call_args[i]->type == NODE_LITERAL && ((LiteralNode *)call_args[i])->lit_type == LIT_FLOAT) ak = 2;
                     const char *conv = NULL;
-                    if (pk == 2 && ak != 2 && ak != 0) conv = "float";
+                    /* C promotes a float passed through `...` to double */
+                    if (callee && callee->is_variadic && i >= callee->param_count && ak == 4) conv = "float";
+                    else if (pk == 2 && ak != 2 && ak != 0) conv = "float";
                     else if (pk == 4 && ak != 4 && ak != 0) conv = "float32";
                     else if (pk == 1 && (ak == 2 || ak == 4)) conv = "int";
                     if (conv) {
@@ -2375,6 +2323,18 @@ static int lower_expr(ASTNode *node, LowerState *s) {
         int t = alloc_temp(s);
 
         /* array.len / array.cap */
+        if (ma->object && ma->object->resolved_type.kind == TYPE_ARRAY &&
+            ma->object->resolved_type.fixed_size > 0 &&
+            (ma->object->type == NODE_MEMBER_ACCESS || (ma->object->type == NODE_IDENTIFIER &&
+             lower_is_self_field(s, ((IdentifierNode *)ma->object)->name)))) {
+            IRInstr *ins = ir_emit(s->mod, IR_CONST_INT);
+            ins->dest = irop_temp(t); ins->src1 = irop_const_int(ma->object->resolved_type.fixed_size);
+            return t;
+        }
+        {
+            int addr = lower_fixed_field(node, s, NULL);
+            if (addr >= 0) return addr;
+        }
         if (ma->object && ma->object->resolved_type.kind == TYPE_ARRAY) {
             IROpcode irop = strcmp(ma->member, "cap") == 0 ? IR_ARRAY_CAP : IR_ARRAY_LEN;
             int tobj = lower_expr(ma->object, s);
@@ -2535,7 +2495,11 @@ static int lower_expr(ASTNode *node, LowerState *s) {
         const char *flat_elem_type = NULL;
         /* Detect static array access — use IR_ADDROF instead of IR_LOAD_VAR
          * so we get the address of the flat .data block, not its first value. */
-        if (ix->object->type == NODE_IDENTIFIER) {
+        int fixed = lower_fixed_field(ix->object, s, &flat_elem_type);
+        if (fixed >= 0) {
+            tobj = fixed;
+            is_flat = 1;
+        } else if (ix->object->type == NODE_IDENTIFIER) {
             const char *oname = ((IdentifierNode *)ix->object)->name;
             const LocalStaticAlias *lsa = lower_find_local_static(s, oname);
             if (lsa && lsa->array_size > 0) {
@@ -2944,6 +2908,29 @@ static void lower_stmt(ASTNode *node, LowerState *s) {
 
     case NODE_MEMBER_ASSIGN: {
         MemberAssignNode *ma = (MemberAssignNode *)node;
+        /* typecheck stamps the field's type here when it is a fixed array */
+        if (node->resolved_type.kind == TYPE_ARRAY && node->resolved_type.fixed_size > 0) {
+            MemberAccessNode *dst = calloc(1, sizeof *dst);
+            dst->base.type = NODE_MEMBER_ACCESS;
+            dst->base.resolved_type = node->resolved_type;
+            dst->object = ma->object; dst->member = ma->member;
+            const char *elem = NULL;
+            int addr = lower_fixed_field((ASTNode *)dst, s, &elem);
+            ArrayLiteralNode *al = (ArrayLiteralNode *)ma->value;
+            for (int i = 0; addr >= 0 && i < node->resolved_type.fixed_size; i++) {
+                int tv;
+                if (i < al->elem_count) tv = lower_expr(al->elements[i], s);
+                else {
+                    tv = alloc_temp(s);
+                    IRInstr *z = ir_emit(s->mod, IR_CONST_INT);
+                    z->dest = irop_temp(tv); z->src1 = irop_const_int(0);
+                }
+                IRInstr *st = ir_emit(s->mod, IR_ARRAY_STORE);
+                st->src1 = irop_temp(addr); st->src2 = irop_const_int(i); st->extra_src = irop_temp(tv);
+                st->extra_int = 1; st->str_extra = elem ? strdup(elem) : NULL;
+            }
+            break;
+        }
         if (lower_is_value_struct(s, &ma->value->resolved_type)) {
             /* `o.field = structValue;` - copy the whole nested struct into the field */
             const char *otype = (ma->object && ma->object->resolved_type.kind == TYPE_SIMPLE &&
@@ -3010,7 +2997,11 @@ static void lower_stmt(ASTNode *node, LowerState *s) {
         int is_flat_store = 0;
         const char *flat_store_elem_type = NULL;
         /* Same logic as NODE_INDEX: use IR_ADDROF for static array objects. */
-        if (ia->object->type == NODE_IDENTIFIER) {
+        int fixed = lower_fixed_field(ia->object, s, &flat_store_elem_type);
+        if (fixed >= 0) {
+            tobj = fixed;
+            is_flat_store = 1;
+        } else if (ia->object->type == NODE_IDENTIFIER) {
             const char *oname = ((IdentifierNode *)ia->object)->name;
             const LocalStaticAlias *lsa = lower_find_local_static(s, oname);
             if (lsa && lsa->array_size > 0) {
@@ -3881,11 +3872,16 @@ IRModule *lower_program(ProgramNode *prog) {
     /* Globals whose initializer is code (`static array<int> g = [1,2];`) are
        assigned at the top of main, in declaration order. */
     {
-        ASTNode **init = NULL; int ninit = 0;
+        ASTNode **init = NULL; int ninit = 0, warn_no_main = 0;
         for (int i = 0; i < prog->decl_count; i++) {
             StaticVarNode *sv = (StaticVarNode *)prog->declarations[i];
-            if (!sv || sv->base.type != NODE_STATIC_VAR || !ast_needs_runtime_init(sv->initializer)) continue;
+            if (!sv || sv->base.type != NODE_STATIC_VAR) continue;
+            /* a string's address can't be put in .data yet (hygen has no data relocations) */
+            int is_str = sv->initializer && sv->initializer->type == NODE_LITERAL &&
+                         ((LiteralNode *)sv->initializer)->lit_type == LIT_STRING;
+            if (!is_str && !ast_needs_runtime_init(sv->initializer)) continue;
             AssignNode *as = make_assign(sv->var_name, sv->initializer);
+            if (!is_str) warn_no_main = 1;
             init = realloc(init, (ninit + 1) * sizeof(ASTNode *));
             init[ninit++] = (ASTNode *)as;
         }
@@ -3899,7 +3895,7 @@ IRModule *lower_program(ProgramNode *prog) {
             memcpy(body, init, ninit * sizeof(ASTNode *));
             memcpy(body + ninit, mainfn->body, mainfn->body_count * sizeof(ASTNode *));
             mainfn->body = body; mainfn->body_count += ninit;
-        } else if (ninit) {
+        } else if (warn_no_main) {
             fprintf(stderr, "hylian: warning: no main() here, so globals with non-constant initializers start out empty\n");
         }
         free(init);

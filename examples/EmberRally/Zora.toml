@@ -1,0 +1,14 @@
+[project]
+name = "ember_rally"
+version = "0.1.0"
+
+[target.ember_rally]
+type = "bin"
+sources = ["src/main.hy"]
+
+[[target.ember_rally.deps]]
+git = "raysan5/raylib"
+header = "src/raylib.h"
+header_only = false
+# what raylib itself links against (Linux)
+libs = ["GL", "X11", "m", "pthread", "dl", "rt"]

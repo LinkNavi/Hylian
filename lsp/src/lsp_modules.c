@@ -219,7 +219,7 @@ void std_root_for(const ZoraInfo *z, char *out, size_t n) {
     if (home) snprintf(cand[c++], sizeof(cand[0]), "%s/.hylian/std", home);
     /* a checkout of the Hylian repo itself */
     snprintf(cand[c++], sizeof(cand[0]), "%s/stdlib", z->workspace);
-    snprintf(cand[c++], sizeof(cand[0]), "%s/runtime/std", z->root);
+    snprintf(cand[c++], sizeof(cand[0]), "%s/stdlib", z->root);
     for (int i = 0; i < c; i++)
         if (dir_has_hy(cand[i])) { snprintf(out, n, "%s", cand[i]); return; }
     out[0] = '\0';

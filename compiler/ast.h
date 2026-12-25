@@ -141,6 +141,8 @@ typedef struct {
     char **cap_names;
     Type *cap_types;
     int cap_count;
+    int is_extern;      /* `extern int f(...);`: defined in C */
+    int is_variadic;    /* extern only: ends in `...` */
 } FuncNode;
 
 /* fn(int x) -> int { ... }. Typecheck lifts the body into `lifted` (a FuncNode
@@ -330,6 +332,8 @@ typedef struct {
     int include_count;
     char **cpp_includes;
     int cpp_include_count;
+    char **links;       /* `extern link "name";` libraries */
+    int link_count;
 } ProgramNode;
 
 typedef struct {

@@ -15,6 +15,7 @@
   "try"
   "fn"
   "asm"
+  "extern"
   "switch"
   "case"
   "default"

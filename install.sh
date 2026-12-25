@@ -302,16 +302,16 @@ STDLIB_TMP="${TMP_DIR}/stdlib"
 mkdir -p "$STDLIB_TMP"
 tar -xzf "$STDLIB_TAR" -C "$STDLIB_TMP"
 
-# The tarball contains a runtime/ tree; copy it into STD_DIR
-RUNTIME_SRC=$(find "$STDLIB_TMP" -type d -name "runtime" | head -1)
-if [ -z "$RUNTIME_SRC" ]; then
-    fail "Could not find 'runtime/' directory in stdlib tarball."
+# The tarball holds stdlib/ (copied into STD_DIR) and runtime/platform/
+STD_SRC="${STDLIB_TMP}/stdlib"
+if [ ! -d "$STD_SRC" ]; then
+    fail "Could not find 'stdlib/' directory in stdlib tarball."
     exit 1
 fi
 
 std_copied=0
 while IFS= read -r -d '' obj; do
-    rel="${obj#${RUNTIME_SRC}/std/}"
+    rel="${obj#${STD_SRC}/}"
     dest="${STD_DIR}/${rel}"
     dest_dir="$(dirname "$dest")"
     if [ ! -d "$dest_dir" ]; then
@@ -319,11 +319,11 @@ while IFS= read -r -d '' obj; do
     fi
     maybe_sudo "$dest_dir" -- cp "$obj" "$dest"
     std_copied=$((std_copied + 1))
-done < <(find "${RUNTIME_SRC}/std" -name "*.o" -print0 2>/dev/null)
+done < <(find "${STD_SRC}" -name "*.o" -print0 2>/dev/null)
 
 hyi_copied=0
 while IFS= read -r -d '' hyi; do
-    rel="${hyi#${RUNTIME_SRC}/std/}"
+    rel="${hyi#${STD_SRC}/}"
     dest="${STD_DIR}/${rel}"
     dest_dir="$(dirname "$dest")"
     if [ ! -d "$dest_dir" ]; then
@@ -331,11 +331,11 @@ while IFS= read -r -d '' hyi; do
     fi
     maybe_sudo "$dest_dir" -- cp "$hyi" "$dest"
     hyi_copied=$((hyi_copied + 1))
-done < <(find "${RUNTIME_SRC}/std" -name "*.hyi" -print0 2>/dev/null)
+done < <(find "${STD_SRC}" -name "*.hyi" -print0 2>/dev/null)
 
 hy_copied=0
 while IFS= read -r -d '' hy; do
-    rel="${hy#${RUNTIME_SRC}/std/}"
+    rel="${hy#${STD_SRC}/}"
     dest="${STD_DIR}/${rel}"
     dest_dir="$(dirname "$dest")"
     if [ ! -d "$dest_dir" ]; then
@@ -343,14 +343,14 @@ while IFS= read -r -d '' hy; do
     fi
     maybe_sudo "$dest_dir" -- cp "$hy" "$dest"
     hy_copied=$((hy_copied + 1))
-done < <(find "${RUNTIME_SRC}/std" -name "*.hy" -print0 2>/dev/null)
+done < <(find "${STD_SRC}" -name "*.hy" -print0 2>/dev/null)
 
 plat_copied=0
 while IFS= read -r -d '' obj; do
     fname="$(basename "$obj")"
     maybe_sudo "$PLATFORM_DIR" -- cp "$obj" "${PLATFORM_DIR}/${fname}"
     plat_copied=$((plat_copied + 1))
-done < <(find "${RUNTIME_SRC}/platform" -maxdepth 1 \( -name "*.o" -o -name "*.ld" \) -print0 2>/dev/null)
+done < <(find "${STDLIB_TMP}/runtime/platform" -maxdepth 1 \( -name "*.o" -o -name "*.ld" \) -print0 2>/dev/null)
 
 ok "Stdlib modules:   ${std_copied} .o files  +  ${hyi_copied} .hyi files  +  ${hy_copied} .hy files"
 ok "Platform objects: ${plat_copied} files"

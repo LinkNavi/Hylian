@@ -126,6 +126,14 @@ expect "unmarked field of a class with a constructor" \
 $'class A { int x; A() { x = 1; } }\nint main() { A a = new A(); return a.x; }\n' \
 "is private"
 
+expect "wrong pointer type passed to C" \
+$'struct A { int x; }\nstruct B { int x; }\nextern int f(*A p);\nint main() { B b; return f(&b); }\n' \
+"expected '*A', got '*B'"
+
+expect "missing vendor interface stops at once" \
+$'include { vendors.nope, }\nint main() { return nope(); }\n' \
+"cannot open vendor interface for 'vendors.nope'"
+
 expect "undefined variable suggests the closest name" \
 $'int main() {\n    int total = 1;\n    return totl;\n}\n' \
 "hint: did you mean 'total'?"

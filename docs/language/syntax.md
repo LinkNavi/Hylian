@@ -372,6 +372,7 @@ public class Player {
 - Fields default to **private** when written with no modifier (`type name;`);
   `public type name;` and `private type name;` are both explicit spellings of the
   public/private cases respectively.
+  Methods are always public; writing `public` on one is allowed and changes nothing.
   A class without a constructor is a by-value struct: its unmarked fields are readable
   anywhere, and only an explicit `private` restricts one.
 - A constructor is written as a method whose body sits inside the class — by
@@ -678,12 +679,28 @@ module MathUtils {
 ## C Interop
 
 ```hylian
-ccpinclude "stdio.h";
+extern link "m";                      // link with -lm
+extern float sqrt(float x);
+extern int32 printf(str fmt, ...);    // variadic
+
+struct Vec2 { float32 x; float32 y; } // same layout as the C struct
+struct Handle {}                      // opaque: only ever used as *Handle
+extern *Handle open_it(*Vec2 at, fn(int32) -> void on_done);
 ```
 
-Registers a C header for the FFI/vendor system to pull in. The fuller FFI story
-(`.hyi` interface files, linking against native `.so`s) is covered in
-[Vendor Packages & FFI](vendors.md).
+Use C's exact widths (`int32` for `int`, `float32` for `float`). `*A` and `*B` are different
+types; `*void`, `usize`, `nil` and `0` fit any pointer. Calls are type checked like any other.
+
+Structs are laid out as in C, with each field aligned; `packed` removes the padding.
+
+A fixed array field (`int32 v[4];`) is stored inline, as in C. Index it, take `.len`, or
+assign it a literal. It isn't an `array<T>`, indexing it is **not** bounds checked, and arrays
+of structs can't be indexed yet.
+
+`hylian` itself doesn't link: it writes the `extern link` names to `<output>.links`, which
+Zora reads. `ccpinclude` does nothing and now warns.
+
+Generated bindings and `.hyi` files are covered in [Vendor Packages & FFI](vendors.md).
 
 ## Error Handling
 

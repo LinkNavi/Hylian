@@ -32,6 +32,8 @@ module.exports = grammar({
         choice(
           $.include_stmt,
           $.ccpinclude_stmt,
+          $.extern_decl,
+          $.extern_link,
           $.module_decl,
           $.module_header,
           $.class_decl,
@@ -72,6 +74,22 @@ module.exports = grammar({
     module_path: ($) => seq($.identifier, repeat(seq(".", $.identifier))),
 
     ccpinclude_stmt: ($) => seq("ccpinclude", $.string_literal, ";"),
+
+    // `extern int puts(str s);` - a function defined in C
+    extern_decl: ($) =>
+      seq(
+        "extern",
+        field("type", $.type),
+        optional("?"),
+        field("name", $.identifier),
+        "(",
+        optional(seq($.param, repeat(seq(",", $.param)), optional(seq(",", "...")))),
+        ")",
+        ";",
+      ),
+
+    // `extern link "raylib";`
+    extern_link: ($) => seq("extern", "link", $.string_literal, ";"),
 
     // ── Enum declarations ────────────────────────────────────────────────────
     enum_decl: ($) =>
@@ -264,6 +282,7 @@ module.exports = grammar({
 
     method_decl: ($) =>
       seq(
+        optional("public"),
         optional("naked"),
         field("return_type", $.type),
         optional("?"),

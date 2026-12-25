@@ -301,6 +301,8 @@ static char *rewrite_interpolation(const char *body, size_t blen) {
 "private"           { return PRIVATE; }
 "if"                { return IF; }
 "else"              { return ELSE; }
+"extern"            { return EXTERN; }
+"..."               { return ELLIPSIS; }
 "return"            { return RETURN; }
 "new"               { return NEW; }
 "nil"               { return NIL; }

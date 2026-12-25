@@ -188,6 +188,25 @@ static void hyi_parse_params(const char *open_paren, ASTNode ***out_params, int 
     }
 }
 
+extern int yyparse(void);
+extern void yyrestart(FILE *f);
+extern int yylineno, lex_col;
+extern ProgramNode *root;
+extern const char *current_parse_file;
+
+/* The original .hyi format (`module x.y`, `fn name(a: int)`) has its own reader below. */
+static int hyi_is_legacy(FILE *f) {
+    char line[1024];
+    int legacy = 0;
+    while (!legacy && fgets(line, sizeof(line), f)) {
+        char *s = trim(line);
+        legacy = !strncmp(s, "fn ", 3) || !strncmp(s, "link \"", 6) || !strncmp(s, "pkg \"", 5) ||
+                 (!strncmp(s, "module ", 7) && !strchr(s, '{'));
+    }
+    rewind(f);
+    return legacy;
+}
+
 /* Parse a .hyi file into a synthetic ProgramNode.
    Also writes the first "link" library name into *out_link (heap-allocated),
    and collects all "pkg" directive names into out_pkgs / out_pkg_count.
@@ -200,6 +219,22 @@ ProgramNode *parse_hyi_into_program(const char *filepath, char **out_link,
 
     FILE *f = fopen(filepath, "r");
     if (!f) return NULL;
+
+    if (!hyi_is_legacy(f)) {
+        /* an ordinary Hylian file of declarations: use the real parser */
+        const char *saved_file = current_parse_file;
+        root = NULL;
+        yyrestart(f);
+        yylineno = 1;
+        lex_col = 0;
+        current_parse_file = filepath;
+        yyparse();
+        fclose(f);
+        current_parse_file = saved_file;
+        ProgramNode *p = root;
+        root = NULL;
+        return p;
+    }
 
     ProgramNode *prog = make_program();
 
@@ -465,6 +500,9 @@ ProgramNode *parse_hyi_into_program(const char *filepath, char **out_link,
             }
             continue;
         }
+
+        if (strncmp(s, "//", 2) != 0)
+            fprintf(stderr, "hylian: warning: %s:%d: not understood, ignored: %s\n", filepath, hyi_line, s);
     }
 
     fclose(f);
@@ -536,8 +574,8 @@ void loader_resolve_include(const char *inc, const char *src_dir, const char *fi
         /* source-tree layout, relative layout, src_dir IS the std dir,
            src_dir/std, then the installed toolchain */
         char *roots[5] = {
-            fmt_path("%s/runtime/std", project_root, NULL, NULL),
-            strdup("runtime/std"),
+            fmt_path("%s/stdlib", project_root, NULL, NULL),
+            strdup("stdlib"),
             strdup(src_dir),
             fmt_path("%s/std", src_dir, NULL, NULL),
             strdup(inst_std),

@@ -57,6 +57,7 @@ ProgramNode *make_program() {
     n->declarations = NULL; n->decl_count = 0;
     n->includes = NULL; n->include_count = 0;
     n->cpp_includes = NULL; n->cpp_include_count = 0;
+    n->links = NULL; n->link_count = 0;
     return n;
 }
 
@@ -111,6 +112,7 @@ FuncNode *make_func(Type return_type, char *name) {
     n->module_name = NULL;
     n->type_params = NULL; n->type_param_count = 0;
     n->is_lambda = 0; n->cap_names = NULL; n->cap_types = NULL; n->cap_count = 0;
+    n->is_extern = 0; n->is_variadic = 0;
     return n;
 }
 
@@ -633,27 +635,54 @@ int ast_field_byte_width(ClassNode **classes, int class_count, FieldNode *f) {
     return width;
 }
 
+/* Layout follows C: each field sits at a multiple of its alignment and the size
+   is a multiple of the largest one, so structs can be shared with C as they are.
+   `packed` removes the padding. */
+static int field_align(ClassNode **classes, int class_count, FieldNode *f, int depth) {
+    const char *en = f->field_type.name ? f->field_type.name : "int";
+    if (f->field_type.kind == TYPE_ARRAY && f->field_type.fixed_size > 0 &&
+        f->field_type.elem_type_count > 0 && f->field_type.elem_types)
+        en = f->field_type.elem_types[0].name;
+    ClassNode *nested = ast_find_class(classes, class_count, en);
+    if (!nested) return ast_prim_width(en);
+    int al = 1;
+    if (nested->is_packed || depth > 8) return al;
+    for (int i = 0; i < nested->field_count; i++) {
+        if (!nested->fields[i]) continue;
+        int a = field_align(classes, class_count, nested->fields[i], depth + 1);
+        if (a > al) al = a;
+    }
+    return al;
+}
+
+static int round_to(int n, int al) { return al > 1 ? (n + al - 1) / al * al : n; }
+
+/* Walks the fields; returns `field`'s offset, or the whole size when field is NULL
+   (-1 if there is no such field). */
+static int class_layout(ClassNode **classes, int class_count, ClassNode *cn,
+                        const char *field, FieldNode **found) {
+    int end = 0, max_al = 1;
+    for (int i = 0; i < cn->field_count; i++) {
+        FieldNode *f = cn->fields[i];
+        if (!f) continue;
+        int w = ast_field_byte_width(classes, class_count, f);
+        int al = cn->is_packed ? 1 : field_align(classes, class_count, f, 0);
+        int off = cn->is_union ? 0 : round_to(end, al);
+        if (field && f->name && strcmp(f->name, field) == 0) {
+            if (found) *found = f;
+            return off;
+        }
+        if (al > max_al) max_al = al;
+        if (off + w > end) end = off + w;
+    }
+    if (field) return -1;
+    return end ? round_to(end, max_al) : 8;
+}
+
 int ast_class_byte_size(ClassNode **classes, int class_count, const char *name) {
     ClassNode *cn = ast_find_class(classes, class_count, name);
     if (!cn) return 8;
-
-    if (cn->is_union) {
-        int max_w = 0;
-        for (int i = 0; i < cn->field_count; i++) {
-            int w = ast_field_byte_width(classes, class_count, cn->fields[i]);
-            if (w > max_w) max_w = w;
-        }
-        int sz = max_w ? max_w : 8;
-        if (sz % 8 != 0) sz += 8 - sz % 8;
-        return sz;
-    }
-
-    int sz = 0;
-    for (int i = 0; i < cn->field_count; i++)
-        sz += ast_field_byte_width(classes, class_count, cn->fields[i]);
-    if (sz == 0) sz = 8;
-    if (!cn->is_packed && sz % 16 != 0) sz += 16 - sz % 16;
-    return sz;
+    return class_layout(classes, class_count, cn, NULL, NULL);
 }
 
 int ast_field_offset(ClassNode **classes, int class_count,
@@ -665,36 +694,28 @@ int ast_field_offset(ClassNode **classes, int class_count,
     ClassNode *cn = ast_find_class(classes, class_count, cls);
     if (!cn || !field) return -1;
 
-    int running = 0;
-    for (int i = 0; i < cn->field_count; i++) {
-        FieldNode *f = cn->fields[i];
-        if (!f) continue;
-        int w = ast_field_byte_width(classes, class_count, f);
-        if (f->name && strcmp(f->name, field) == 0) {
-            if (out_width) {
-                /* A fixed-size array field is addressed as a whole block, so
-                   report pointer width rather than the block's total size —
-                   callers load its base address, not its contents. */
-                if (f->field_type.kind == TYPE_ARRAY && f->field_type.fixed_size > 0)
-                    *out_width = 8;
-                else
-                    *out_width = w;
-            }
-            if (out_type_name)
-                *out_type_name = f->field_type.name;
-            return cn->is_union ? 0 : running;
-        }
-        if (!cn->is_union) running += w;
+    FieldNode *f = NULL;
+    int off = class_layout(classes, class_count, cn, field, &f);
+    if (off < 0) return -1;
+    if (out_width) {
+        /* A fixed-size array field is addressed as a whole block, so report
+           pointer width rather than the block's total size — callers load its
+           base address, not its contents. */
+        if (f->field_type.kind == TYPE_ARRAY && f->field_type.fixed_size > 0)
+            *out_width = 8;
+        else
+            *out_width = ast_field_byte_width(classes, class_count, f);
     }
-    return -1;
+    if (out_type_name)
+        *out_type_name = f->field_type.name;
+    return off;
 }
 
 /* SysV x86-64 classification of a flat by-value struct, for calling C.
    Returns an aggregate descriptor - (C size << 2) | sse mask, bit k set when
    eightbyte k holds only float/double fields (passed in an xmm register
-   rather than a general one) - or 0 when the struct can't be passed the way C
-   would (nested structs, arrays, unions, or padding: Hylian lays fields out
-   back to back, so a field that C would align differently can't be matched).
+   rather than a general one) - or 0 when the struct has nested structs, arrays,
+   unions or padding, which go through ast_c_layout instead.
    Structs over 16 bytes are MEMORY class: the mask is unused. */
 int ast_sysv_aggregate(ClassNode **classes, int class_count, const char *name) {
     ClassNode *cn = ast_find_class(classes, class_count, name);
@@ -756,7 +777,8 @@ static int c_walk(ClassNode **classes, int class_count, ClassNode *cn, int hbase
         const char *en;
         int count = c_field_elem(f, &en);
         ClassNode *nested = ast_find_class(classes, class_count, en);
-        if (cn->is_union) { hoff = hbase; coff = cbase; }
+        if (cn->is_union) coff = cbase;
+        hoff = hbase + ast_field_offset(classes, class_count, cn->name, f->name, NULL, NULL);
         for (int k = 0; k < count; k++) {
             if (nested && !nested->has_ctor && nested->field_count > 0) {
                 int al = c_align_of(classes, class_count, nested, depth + 1);

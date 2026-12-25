@@ -8,12 +8,14 @@ lsp/editors/nvim/
 lsp/vendor/tree-sitter/
 lsp/vendor/tree-sitter-c/
 lsp/tree-sitter-hylian
-Goose/
+# Symlinks to their own repos
+Goose
+Zora
 # Build artefacts
 *.o
 *.out
 hylian
-
+UseTests/
 # Compiler generated files
 compiler/lex.yy.c
 compiler/parser.tab.c
@@ -39,3 +41,9 @@ __pycache__/
 *.pyc
 !tests/stdlib/ffi/vendors/
 !tests/lsp/fixture/app/vendors/
+
+# Zora and benchmark output, editor caches
+zora-build/
+zora-deps/
+bench/bin/
+.cache/

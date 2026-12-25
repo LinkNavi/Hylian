@@ -277,7 +277,7 @@ def _prompt_stable_version() -> str:
 # components individually without re-downloading everything.
 #
 #   compiler  — just the `hylian` binary
-#   stdlib    — runtime/std/**  +  runtime/platform/**
+#   stdlib    — stdlib/**  +  runtime/platform/**
 #   linkle    — linkle.py
 
 
@@ -302,7 +302,7 @@ def _assemble_tarballs() -> dict[str, bytes]:
     compiler_tar = _make_tarball(HYLIAN_ROOT, ["hylian"])
     ok(f"compiler tarball  {len(compiler_tar):,} bytes")
 
-    stdlib_tar = _make_tarball(HYLIAN_ROOT, ["runtime"])
+    stdlib_tar = _make_tarball(HYLIAN_ROOT, ["stdlib", "runtime/platform"])
     ok(f"stdlib tarball    {len(stdlib_tar):,} bytes")
 
     linkle_tar = _make_tarball(HYLIAN_ROOT, ["linkle.py"])

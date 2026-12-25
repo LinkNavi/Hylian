@@ -408,6 +408,7 @@ static int destructure_counter = 0;
 %token PLUS_ASSIGN MINUS_ASSIGN STAR_ASSIGN SLASH_ASSIGN MOD_ASSIGN
 %token LSHIFT_ASSIGN RSHIFT_ASSIGN AND_ASSIGN OR_ASSIGN XOR_ASSIGN
 %token DO DEFER TYPEDEF DOTDOT DOTDOTEQ
+%token EXTERN ELLIPSIS
 %token AND OR NOT
 %token GE LE EQ NE GT LT
 %token ADDROF_FN FN ARROW TRY GLT
@@ -425,7 +426,7 @@ static int destructure_counter = 0;
 %type <node> module_member
 %type <enum_node> enum_decl enum_body
 %type <method_node> method_decl
-%type <func_node> func_decl
+%type <func_node> func_decl extern_decl
 %type <field_node> field_decl
 %type <type_node> type tuple_type type_item
 %type <node> expr stmt return_stmt var_decl member_decl for_init ctor_decl
@@ -475,6 +476,21 @@ program:
         $$ = $1;
         $$->declarations = realloc($$->declarations, ($$->decl_count+1)*sizeof(ASTNode*));
         $$->declarations[$$->decl_count++] = (ASTNode*)$2;
+    }
+    | program extern_decl {
+        $$ = $1;
+        $$->declarations = realloc($$->declarations, ($$->decl_count+1)*sizeof(ASTNode*));
+        $$->declarations[$$->decl_count++] = (ASTNode*)$2;
+    }
+    /* `extern link "raylib";` - `link` is not a keyword */
+    | program EXTERN IDENTIFIER STRING_LITERAL SEMICOLON {
+        $$ = $1;
+        if (strcmp($3, "link") != 0) yyerror("expected `extern link \"name\";` or a function declaration");
+        else {
+            $$->links = realloc($$->links, ($$->link_count+1)*sizeof(char*));
+            $$->links[$$->link_count++] = strndup($4 + 1, strlen($4) - 2);
+        }
+        free($3); free($4);
     }
     | program STATIC func_decl {
         $$ = $1;
@@ -1016,6 +1032,23 @@ module_member:
     | static_var_decl { $$ = $1; }
     ;
 
+/* a function defined in C */
+extern_decl:
+    EXTERN type IDENTIFIER LPAREN param_list RPAREN SEMICOLON {
+        $$ = make_func($2, $3); $$->is_extern = 1;
+        if ($5) { NodeList* pl=(NodeList*)$5; $$->params=pl->items; $$->param_count=pl->count; free(pl); }
+    }
+    | EXTERN type QUESTION IDENTIFIER LPAREN param_list RPAREN SEMICOLON {
+        Type t=$2; t.nullable=1;
+        $$ = make_func(t, $4); $$->is_extern = 1;
+        if ($6) { NodeList* pl=(NodeList*)$6; $$->params=pl->items; $$->param_count=pl->count; free(pl); }
+    }
+    | EXTERN type IDENTIFIER LPAREN params COMMA ELLIPSIS RPAREN SEMICOLON {
+        $$ = make_func($2, $3); $$->is_extern = 1; $$->is_variadic = 1;
+        NodeList* pl=(NodeList*)$5; $$->params=pl->items; $$->param_count=pl->count; free(pl);
+    }
+    ;
+
 func_decl:
     type IDENTIFIER LPAREN param_list RPAREN LBRACE stmt_list RBRACE {
         $$ = make_func($1, $2);
@@ -1064,6 +1097,7 @@ class_body:
 member_decl:
     field_decl  { $$ = (ASTNode*)$1; }
     | method_decl { $$ = (ASTNode*)$1; }
+    | PUBLIC method_decl { $$ = (ASTNode*)$2; }  /* methods are always public */
     | ctor_decl { $$ = (ASTNode*)$1; }
     /* error recovery: skip a malformed member up to the next '}' or ';' */
     | error SEMICOLON { $$ = NULL; yyerrok; }

@@ -11,6 +11,32 @@ The vendor system lets you wrap native shared libraries and distribute pure-Hyli
 
 ---
 
+## Generating bindings
+
+A system dependency in `Zora.toml` gets `vendors/<name>/<name>.hyi` generated from `<name>.h`.
+For a header with another name, run it yourself:
+
+```
+zora bindgen /usr/include/SDL2/SDL.h -o vendors/sdl2/sdl2.hyi
+```
+
+then `include { vendors.sdl2, }`. The `.hyi` is ordinary Hylian (`extern`, `struct`, `const`),
+and `#define` constants are included. Whatever can't be bound (bit-fields, globals,
+function-like macros, C++ classes) is printed and listed at the top of the file.
+`static inline` functions get a small C wrapper, `<name>_shim.c`, which Zora compiles.
+
+Git dependencies are bound the same way. Two keys help with them:
+
+```toml
+[[target.game.deps]]
+git = "raysan5/raylib"
+header = "src/raylib.h"   # header to bind, if it isn't <name>.h
+libs = ["GL", "X11", "m", "pthread", "dl", "rt"]   # what the library itself links against
+```
+
+The sections below that use `module` and `fn name(a: type)` describe the older hand-written
+format, which still works.
+
 ## Calling C: types and the ABI
 
 Function declarations keep their parameter types, and calls follow the SysV x86-64 ABI, so
@@ -273,140 +299,6 @@ vendors {
     mylib: "vendors/mylib",
 }
 ```
-
----
-
-## Automatically Generating Bindings with `bindgen.py`
-
-Writing `.hyi` files by hand works well for small libraries, but large C APIs (SDL2, Vulkan, OpenGL, libpng, …) have hundreds of functions and structs. `tools/bindgen.py` automates this by parsing a C header with **libclang** and emitting a ready-to-use `.hyi` file.
-
-### Requirements
-
-```sh
-pip install libclang
-# On Debian / Ubuntu, also install the native library:
-apt install libclang-dev
-```
-
-### Basic Usage
-
-```sh
-python3 tools/bindgen.py <header> [options]
-```
-
-The only required argument is the path to the C header file. All other options are optional.
-
-### Options
-
-| Option | Short | Description |
-|---|---|---|
-| `--module <name>` | `-m` | Module name to emit (default: `vendors.<stem>`) |
-| `--link <lib>` | `-l` | Shared library soname — can be repeated |
-| `--out <path>` | `-o` | Output `.hyi` path (default: stdout) |
-| `--include <dir>` | `-I` | Extra `-I` flag passed to clang — can be repeated |
-| `--filter <prefix>` | `-f` | Only emit symbols whose name starts with this prefix — can be repeated |
-| `--opaque <Type>` | | Treat this struct as an opaque class handle — can be repeated |
-| `--no-structs` | | Skip all struct declarations |
-| `--no-enums` | | Skip all enum → const blocks |
-| `--no-functions` | | Skip all function declarations |
-| `--transitive` | | Also emit symbols from `#include`d headers (default: main header only) |
-| `--with-defines` | | Scrape integer `#define` macros via `gcc -dM -E` and emit as `const` |
-| `--verbose` | `-v` | Log skipped / unknown types to stderr |
-
-### Examples
-
-**SDL2 — full binding**
-
-```sh
-python3 tools/bindgen.py /usr/include/SDL2/SDL.h \
-    --module vendors.sdl2 \
-    --link   libSDL2-2.0.so.0 \
-    --out    vendors/sdl2/sdl2.hyi
-```
-
-**SDL2 — only window and renderer symbols**
-
-```sh
-python3 tools/bindgen.py /usr/include/SDL2/SDL.h \
-    --module vendors.sdl2 \
-    --link   libSDL2-2.0.so.0 \
-    --filter SDL_Create --filter SDL_Destroy --filter SDL_Render \
-    --out    vendors/sdl2/sdl2.hyi
-```
-
-**OpenGL**
-
-```sh
-python3 tools/bindgen.py /usr/include/GL/gl.h \
-    --module vendors.gl \
-    --link   libGL.so.1 \
-    --out    vendors/gl/gl.hyi
-```
-
-**libpng with an extra include directory**
-
-```sh
-python3 tools/bindgen.py /usr/include/png.h \
-    --module vendors.png \
-    --link   libpng16.so.16 \
-    --include /usr/include \
-    --out    vendors/png/png.hyi
-```
-
-**Opaque struct handles** — SDL_Window, SDL_Renderer, and similar types are opaque pointers in C. Use `--opaque` to tell bindgen to emit them as opaque `class` declarations instead of attempting to expand their fields:
-
-```sh
-python3 tools/bindgen.py /usr/include/SDL2/SDL.h \
-    --module   vendors.sdl2 \
-    --link     libSDL2-2.0.so.0 \
-    --opaque   SDL_Window \
-    --opaque   SDL_Renderer \
-    --opaque   SDL_Texture \
-    --out      vendors/sdl2/sdl2.hyi
-```
-
-### After Generating
-
-Once the `.hyi` is generated, add the vendor entry to your `linkle.hy` as you normally would:
-
-```
-vendors {
-    sdl2: "vendors/sdl2",
-}
-```
-
-The generated file may include symbols you don't need. You can trim it by hand or re-run with `--filter` to narrow the output.
-
-### Working with Large Libraries (SDL2, Vulkan, OpenGL)
-
-Umbrella headers like `SDL.h` pull in hundreds of functions, structs, and enum constants. The LSP completion table has a fixed capacity, so for very large libraries it is recommended to generate a **filtered** `.hyi` containing only the symbols your project actually uses:
-
-```sh
-# SDL2 — only the symbols needed for a basic window + renderer app
-python3 tools/bindgen.py /usr/include/SDL2/SDL.h \
-    --module vendors.sdl2 \
-    --link   libSDL2-2.0.so.0 \
-    --filter SDL_Init       --filter SDL_Quit \
-    --filter SDL_Create     --filter SDL_Destroy \
-    --filter SDL_SetRender  --filter SDL_Render \
-    --filter SDL_PollEvent  --filter SDL_Delay \
-    --filter SDL_GetError \
-    --out    vendors/sdl2/sdl2.hyi
-```
-
-This produces a compact `.hyi` with only the window, renderer, event, and timing functions rather than the full 800+ function surface area.
-
-**Tip — keep `--with-defines` off for filtered builds.** The `--with-defines` flag scrapes `#define` macros through the preprocessor, which can add hundreds of SDL constant entries. Instead, add only the constants you need as `const` lines in your own `.hy` file:
-
-```hylian
-// src/sdl_consts.hy  — hand-picked SDL constants
-const int SDL_INIT_VIDEO   = 32;
-const int SDL_WINDOW_SHOWN = 4;
-const int SDL_QUIT         = 256;
-const int SDL_KEYDOWN      = 768;
-```
-
-This keeps the LSP snappy and completions focused.
 
 ---
 

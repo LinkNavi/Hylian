@@ -313,8 +313,8 @@ fi
 # installed toolchain (compiler.c's candidate 5) - without this, hhdm_offset/
 # memmap_*/read_cr/write_cr/save_regs/etc. fail typecheck as undefined
 # functions for any kernel project outside the Hylian source tree itself.
-if [ -f "./runtime/std/kernel.hyi" ]; then
-    maybe_sudo "$STD_DIR" -- cp ./runtime/std/kernel.hyi "${STD_DIR}/kernel.hyi"
+if [ -f "./stdlib/kernel.hyi" ]; then
+    maybe_sudo "$STD_DIR" -- cp ./stdlib/kernel.hyi "${STD_DIR}/kernel.hyi"
     ok "std.kernel interface  →  ${STD_DIR}/kernel.hyi"
 fi
 
