@@ -108,6 +108,7 @@ typedef struct {
     Type field_type;
     char *name;
     int is_public;
+    int is_private; /* written `private`, not just defaulted */
 } FieldNode;
 
 typedef struct {
@@ -416,6 +417,12 @@ typedef struct {
                               must live in a section the bootloader scans for
                               before any of our code runs. */
 } StaticVarNode;
+
+/* initializers that cannot be laid out in .data and must run as code */
+static inline int ast_needs_runtime_init(const ASTNode *e) {
+    return e && (e->type == NODE_ARRAY_LITERAL || e->type == NODE_NEW || e->type == NODE_FUNC_CALL ||
+                 e->type == NODE_METHOD_CALL || e->type == NODE_TERNARY || e->type == NODE_INTERP_STRING);
+}
 
 typedef struct {
     ASTNode base;

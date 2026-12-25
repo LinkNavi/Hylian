@@ -11,7 +11,7 @@ struct Pair<A, B> {
 
 class Box<T> {
     T value;
-    int hits;
+    public int hits;
     Box(T v) { value = v; hits = 0; }
     T get() { hits = hits + 1; return value; }
     void set(T v) { value = v; }

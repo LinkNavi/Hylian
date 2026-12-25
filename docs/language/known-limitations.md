@@ -111,9 +111,3 @@ typed pointer is wanted. An indirect call that returns a struct by value works f
 - `tree-sitter-hylian/` (the packaged copy under `lsp/`) is not kept in step with
   `lsp/grammar/grammar.js`; `tests/grammar_drift.sh` checks the compiler, the LSP and
   `lsp/grammar`.
-
-## Found while writing `examples/RayTracer`
-
-- `for (x in arr)` over an `array<Struct>` yields zeroed elements; index it (`arr[i]`) instead.
-- An array literal of structs returned from a function loses its element data; build it in the caller.
-- A class constructor that takes a struct argument (`S(V c) { center = c; }`) hangs at run time.

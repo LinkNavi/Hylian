@@ -1,6 +1,6 @@
 include { std.io, }
 // objects made with `new` outlive their creator (returned, held in a global) and are reclaimed
-class Point { int x; int y; Point(int a, int b) { x = a; y = b; } int sum() { return x + y; } }
+class Point { public int x; public int y; Point(int a, int b) { x = a; y = b; } int sum() { return x + y; } }
 Point make(int a, int b) { Point p = new Point(a, b); return p; }
 Point keep = new Point(0, 0);
 Error? main() {

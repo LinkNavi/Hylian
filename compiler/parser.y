@@ -1080,7 +1080,7 @@ ctor_decl:
     ;
 
 field_decl:
-    PRIVATE type IDENTIFIER SEMICOLON { $$ = make_field($2, $3, 0); }
+    PRIVATE type IDENTIFIER SEMICOLON { $$ = make_field($2, $3, 0); ((FieldNode *)$$)->is_private = 1; }
     | PUBLIC type IDENTIFIER SEMICOLON  { $$ = make_field($2, $3, 1); }
     | type IDENTIFIER SEMICOLON         { $$ = make_field($1, $2, 0); }
     | tuple_type IDENTIFIER SEMICOLON   { $$ = make_field($1, $2, 0); }

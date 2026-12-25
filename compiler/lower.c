@@ -2772,6 +2772,26 @@ static void lower_stmts(ASTNode **stmts, int count, LowerState *s) {
         lower_stmt(stmts[i], s);
 }
 
+/* `v` (NULL for none) as a value of the multi type `mt`: a new tagged union,
+   unless it already is one. */
+static int lower_multi_box(const Type *mt, ASTNode *v, LowerState *s) {
+    if (v && v->resolved_type.kind == TYPE_MULTI) return lower_expr(v, s);
+    int tag = 0, tval = -1;
+    if (v) {
+        tval = lower_expr(v, s);
+        for (int i = 0; i < mt->elem_type_count; i++) {
+            const Type *et = &mt->elem_types[i];
+            if (et->name && v->resolved_type.name && !strcmp(et->name, v->resolved_type.name)) { tag = i; break; }
+        }
+    }
+    int t = alloc_temp(s);
+    IRInstr *ma = ir_emit(s->mod, IR_MULTI_ALLOC);
+    ma->dest = irop_temp(t);
+    ma->src1 = irop_const_int(tag);
+    ma->src2 = tval >= 0 ? irop_temp(tval) : irop_const_int(0);
+    return t;
+}
+
 static void lower_stmt(ASTNode *node, LowerState *s) {
     {
         int unused;
@@ -2811,24 +2831,7 @@ static void lower_stmt(ASTNode *node, LowerState *s) {
         emit_alloca(s, vd->var_name, tname, vd->var_type.kind);
 
         if (vd->var_type.kind == TYPE_MULTI) {
-            /* Wrap initializer (or zero) in a heap-allocated tagged union */
-            int tag  = 0;
-            int tval = -1;
-            if (vd->initializer) {
-                tval = lower_expr(vd->initializer, s);
-                Type init_type = vd->initializer->resolved_type;
-                for (int ti2 = 0; ti2 < vd->var_type.elem_type_count; ti2++) {
-                    Type *et = &vd->var_type.elem_types[ti2];
-                    if (et->name && init_type.name && strcmp(et->name, init_type.name) == 0) {
-                        tag = ti2; break;
-                    }
-                }
-            }
-            int talloc = alloc_temp(s);
-            IRInstr *ma = ir_emit(s->mod, IR_MULTI_ALLOC);
-            ma->dest = irop_temp(talloc);
-            ma->src1 = irop_const_int(tag);
-            ma->src2 = (tval >= 0) ? irop_temp(tval) : irop_const_int(0);
+            int talloc = lower_multi_box(&vd->var_type, vd->initializer, s);
             IRInstr *sv = ir_emit(s->mod, IR_STORE_VAR);
             sv->str_extra = strdup(vd->var_name);
             sv->src1      = irop_temp(talloc);
@@ -2870,7 +2873,9 @@ static void lower_stmt(ASTNode *node, LowerState *s) {
             lower_struct_assign_var(s, as->var_name, as->value);
             break;
         }
-        int tv = lower_expr(as->value, s);
+        /* typecheck stamps the target's type here when it is a multi */
+        int tv = node->resolved_type.kind == TYPE_MULTI ? lower_multi_box(&node->resolved_type, as->value, s)
+                                                        : lower_expr(as->value, s);
         if (as->value->type == NODE_FUNC_CALL && lower_copy_struct_return(s, as->var_name, tv))
             break;
         /* `x = v;` inside a method, where x is a field: this means `self.x = v`.
@@ -3164,7 +3169,13 @@ static void lower_stmt(ASTNode *node, LowerState *s) {
         if (fi->collection->resolved_type.kind == TYPE_ARRAY &&
             fi->collection->resolved_type.elem_type_count > 0)
             elem_type = fi->collection->resolved_type.elem_types[0].name;
-        emit_alloca(s, fi->var_name, elem_type, TYPE_SIMPLE);
+        const Type *ct = &fi->collection->resolved_type;
+        int over_str = ct->kind == TYPE_SIMPLE && ct->name && !strcmp(ct->name, "str");
+        if (over_str) elem_type = "int";
+        /* a struct element is declared below as `T x = arr[idx];`, which copies it */
+        int over_struct = ct->kind == TYPE_ARRAY && ct->elem_type_count > 0 &&
+                          lower_is_value_struct(s, &ct->elem_types[0]);
+        if (!over_struct) emit_alloca(s, fi->var_name, elem_type, TYPE_SIMPLE);
 
         /* Evaluate collection → store in arr_nm */
         int tarr = lower_expr(fi->collection, s);
@@ -3172,7 +3183,15 @@ static void lower_stmt(ASTNode *node, LowerState *s) {
 
         /* len = arr.len */
         int tlen = alloc_temp(s);
-        { IRInstr *al = ir_emit(s->mod, IR_ARRAY_LEN); al->dest = irop_temp(tlen); al->src1 = irop_temp(tarr); }
+        if (over_str) {
+            IROperand *ops = malloc(sizeof(IROperand));
+            ops[0] = irop_temp(tarr);
+            IRInstr *c = ir_emit(s->mod, IR_CALL);
+            c->dest = irop_temp(tlen); c->str_extra = strdup("_rt_strlen");
+            c->args = ops; c->arg_count = 1;
+        } else {
+            IRInstr *al = ir_emit(s->mod, IR_ARRAY_LEN); al->dest = irop_temp(tlen); al->src1 = irop_temp(tarr);
+        }
         { IRInstr *sv = ir_emit(s->mod, IR_STORE_VAR); sv->str_extra = strdup(len_nm); sv->src1 = irop_temp(tlen); }
 
         /* idx = 0 */
@@ -3199,15 +3218,33 @@ static void lower_stmt(ASTNode *node, LowerState *s) {
         { IRInstr *ge = ir_emit(s->mod, IR_GE); ge->dest = irop_temp(tcmp); ge->src1 = irop_temp(tidx); ge->src2 = irop_temp(tlen2); }
         { IRInstr *j = ir_emit(s->mod, IR_JUMP_IF); j->src1 = irop_temp(tcmp); j->src2 = irop_label(lbl_end); }
 
-        /* elem = arr[idx] */
+        if (over_struct) {
+            IdentifierNode *a = make_identifier(strdup(arr_nm)), *i = make_identifier(strdup(idx_nm));
+            a->base.resolved_type = *ct;
+            i->base.resolved_type = make_simple_type("int", 0);
+            IndexNode *ix = calloc(1, sizeof(IndexNode));
+            ix->base.type = NODE_INDEX;
+            ix->base.resolved_type = ct->elem_types[0];
+            ix->object = (ASTNode *)a; ix->index = (ASTNode *)i;
+            VarDeclNode *vd = make_var_decl(ct->elem_types[0], fi->var_name, (ASTNode *)ix);
+            vd->base.resolved_type = ct->elem_types[0];
+            lower_stmt((ASTNode *)vd, s);
+        } else {
         int tarr2 = alloc_temp(s);
         { IRInstr *lv = ir_emit(s->mod, IR_LOAD_VAR); lv->dest = irop_temp(tarr2); lv->str_extra = strdup(arr_nm); }
         int tidx2 = alloc_temp(s);
         { IRInstr *lv = ir_emit(s->mod, IR_LOAD_VAR); lv->dest = irop_temp(tidx2); lv->str_extra = strdup(idx_nm); }
         int telem = alloc_temp(s);
-        { IRInstr *al = ir_emit(s->mod, IR_ARRAY_LOAD); al->dest = irop_temp(telem); al->src1 = irop_temp(tarr2); al->src2 = irop_temp(tidx2);
-          const char *fl = lower_array_elem_float(&fi->collection->resolved_type); if (fl) al->str_extra2 = strdup(fl); }
+        if (over_str) {
+            int taddr = alloc_temp(s);
+            IRInstr *add = ir_emit(s->mod, IR_ADD); add->dest = irop_temp(taddr); add->src1 = irop_temp(tarr2); add->src2 = irop_temp(tidx2);
+            IRInstr *ld = ir_emit(s->mod, IR_LOAD_PTR); ld->dest = irop_temp(telem); ld->src1 = irop_temp(taddr); ld->str_extra = strdup("uint8");
+        } else {
+            IRInstr *al = ir_emit(s->mod, IR_ARRAY_LOAD); al->dest = irop_temp(telem); al->src1 = irop_temp(tarr2); al->src2 = irop_temp(tidx2);
+            const char *fl = lower_array_elem_float(&fi->collection->resolved_type); if (fl) al->str_extra2 = strdup(fl);
+        }
         { IRInstr *sv = ir_emit(s->mod, IR_STORE_VAR); sv->str_extra = strdup(fi->var_name); sv->src1 = irop_temp(telem); }
+        }
 
         lower_stmts(fi->body, fi->body_count, s);
 
@@ -3245,7 +3282,17 @@ static void lower_stmt(ASTNode *node, LowerState *s) {
             { IRInstr *lv = ir_emit(s->mod, IR_LOAD_VAR); lv->dest = irop_temp(tsubj2); lv->str_extra = strdup(subj_nm); }
             int tval = lower_expr(arm->value, s);
             int tcmp = alloc_temp(s);
-            { IRInstr *eq = ir_emit(s->mod, IR_EQ); eq->dest = irop_temp(tcmp); eq->src1 = irop_temp(tsubj2); eq->src2 = irop_temp(tval); }
+            const Type *st = &sw->subject->resolved_type;
+            if (st->kind == TYPE_SIMPLE && st->name && !strcmp(st->name, "str")) {
+                /* compare the bytes, like `==` */
+                IROperand *ops = malloc(2 * sizeof(IROperand));
+                ops[0] = irop_temp(tsubj2); ops[1] = irop_temp(tval);
+                IRInstr *c = ir_emit(s->mod, IR_CALL);
+                c->dest = irop_temp(tcmp); c->str_extra = strdup("hylian_str_eq");
+                c->args = ops; c->arg_count = 2;
+            } else {
+                IRInstr *eq = ir_emit(s->mod, IR_EQ); eq->dest = irop_temp(tcmp); eq->src1 = irop_temp(tsubj2); eq->src2 = irop_temp(tval);
+            }
             { IRInstr *ji = ir_emit(s->mod, IR_JUMP_IF); ji->src1 = irop_temp(tcmp); ji->src2 = irop_label(arm_lbls[i]); }
         }
         { IRInstr *j = ir_emit(s->mod, IR_JUMP); j->src1 = irop_label(lbl_default); }
@@ -3830,6 +3877,33 @@ IRModule *lower_program(ProgramNode *prog) {
             } \
         } \
     } while(0)
+
+    /* Globals whose initializer is code (`static array<int> g = [1,2];`) are
+       assigned at the top of main, in declaration order. */
+    {
+        ASTNode **init = NULL; int ninit = 0;
+        for (int i = 0; i < prog->decl_count; i++) {
+            StaticVarNode *sv = (StaticVarNode *)prog->declarations[i];
+            if (!sv || sv->base.type != NODE_STATIC_VAR || !ast_needs_runtime_init(sv->initializer)) continue;
+            AssignNode *as = make_assign(sv->var_name, sv->initializer);
+            init = realloc(init, (ninit + 1) * sizeof(ASTNode *));
+            init[ninit++] = (ASTNode *)as;
+        }
+        FuncNode *mainfn = NULL;
+        for (int i = 0; i < prog->decl_count; i++) {
+            FuncNode *fn = (FuncNode *)prog->declarations[i];
+            if (fn && fn->base.type == NODE_FUNC && !strcmp(fn->name, "main")) mainfn = fn;
+        }
+        if (ninit && mainfn) {
+            ASTNode **body = malloc((ninit + mainfn->body_count) * sizeof(ASTNode *));
+            memcpy(body, init, ninit * sizeof(ASTNode *));
+            memcpy(body + ninit, mainfn->body, mainfn->body_count * sizeof(ASTNode *));
+            mainfn->body = body; mainfn->body_count += ninit;
+        } else if (ninit) {
+            fprintf(stderr, "hylian: warning: no main() here, so globals with non-constant initializers start out empty\n");
+        }
+        free(init);
+    }
 
     /* Lower top-level declarations */
     for (int i = 0; i < prog->decl_count; i++) {

@@ -125,7 +125,3 @@ public class BankAccount {
     }
 }
 ```
-
-Note this example also depends on class field access (`balance`), which — independent
-of the `Error?`/`Err()` issues above — has its own current gap; see
-[Known Limitations](known-limitations.md#class-fields-dont-work-yet--implicit-or-explicit).

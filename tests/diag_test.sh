@@ -54,6 +54,78 @@ $'struct P { int x; }\nstruct P { int y; }\nint main() { return 0; }\n' \
 "class 'P' is defined more than once"
 
 
+expect "str into int" \
+$'int main() { int x = "hi"; return 0; }\n' \
+"expected 'int', got 'str'"
+
+expect "int returned as str" \
+$'str f() { return 3; }\nint main() { return 0; }\n' \
+"expected 'str', got 'int'"
+
+expect "str argument for int" \
+$'int f(int a) { return a; }\nint main() { return f("s"); }\n' \
+"expected 'int', got 'str'"
+
+expect "wrong argument count" \
+$'int f(int a) { return a; }\nint main() { return f(1, 2); }\n' \
+"takes 1 argument, but 2 given"
+
+expect "assigning a const" \
+$'int main() { const int x = 1; x = 2; return x; }\n' \
+"cannot assign to const 'x'"
+
+expect "private field" \
+$'class A { private int x; A() { x = 1; } }\nint main() { A a = new A(); return a.x; }\n' \
+"is private"
+
+expect "missing return" \
+$'int f(int a) { if (a > 0) { return 1; } }\nint main() { return f(1); }\n' \
+"without returning a value"
+
+expect "nil into int" \
+$'int main() { int? a = nil; int b = a; return b; }\n' \
+"may be nil"
+
+expect "duplicate case" \
+$'int main() { int x = 1; switch (x) { case 1: {} case 1: {} } return 0; }\n' \
+"duplicate case value"
+
+expect "redeclared local" \
+$'int main() { int x = 1; int x = 2; return x; }\n' \
+"already declared"
+
+expect "nil check does not reach else" \
+$'int? f() { return nil; }\nint main() { int? a = f(); if (a != nil) { return 0; } else { int b = a; return b; } }\n' \
+"may be nil"
+
+expect "nil check ends with its branch" \
+$'int? f() { return nil; }\nint main() { int? a = f(); if (a != nil) { } int b = a; return b; }\n' \
+"may be nil"
+
+expect "nil check undone by assignment" \
+$'int? f() { return nil; }\nint main() { int? a = f(); if (a == nil) { return 0; } a = f(); return a; }\n' \
+"may be nil"
+
+expect "nil check undone by a loop" \
+$'int? f() { return nil; }\nint main() { int? a = f(); if (a == nil) { return 0; } int t = 0; while (t < 3) { t += a; a = f(); } return t; }\n' \
+"may be nil"
+
+expect "nil check on one side of ||" \
+$'int? f() { return nil; }\nint main() { int? a = f(); int x = 1; if (a != nil || x == 1) { return a; } return 0; }\n' \
+"may be nil"
+
+expect "nil returned by a call" \
+$'int? f() { return nil; }\nint main() { int b = f(); return b; }\n' \
+"may be nil"
+
+expect "nil in arithmetic" \
+$'int? f() { return nil; }\nint main() { int? a = f(); return a + 1; }\n' \
+"may be nil"
+
+expect "unmarked field of a class with a constructor" \
+$'class A { int x; A() { x = 1; } }\nint main() { A a = new A(); return a.x; }\n' \
+"is private"
+
 expect "undefined variable suggests the closest name" \
 $'int main() {\n    int total = 1;\n    return totl;\n}\n' \
 "hint: did you mean 'total'?"

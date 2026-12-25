@@ -101,12 +101,15 @@ static void did_you_mean_hint(const char *best, char *buf, size_t n) {
   else buf[0] = '\0';
 }
 
-#define MAX_SCOPE_DEPTH 32
+#define MAX_SCOPE_DEPTH 256
 #define MAX_SCOPE_SYMS 4096
 
 typedef struct {
   char *name;
   Type type;
+  int is_const;
+  int nil_checked; /* known not to be nil at this point of the flow */
+  int shared;      /* global, static or field: a call can change it, so never narrowed */
 } Symbol;
 
 static Symbol symbols[MAX_SCOPE_SYMS];
@@ -129,8 +132,26 @@ static void scope_define(const char *name, Type t) {
   if (sym_count < MAX_SCOPE_SYMS) {
     symbols[sym_count].name = (char *)name;
     symbols[sym_count].type = t;
+    symbols[sym_count].is_const = 0;
+    symbols[sym_count].nil_checked = 0;
+    symbols[sym_count].shared = 0;
     sym_count++;
   }
+}
+
+static Symbol *scope_symbol(const char *name) {
+  for (int i = sym_count - 1; i >= 0; i--)
+    if (symbols[i].name && strcmp(symbols[i].name, name) == 0)
+      return &symbols[i];
+  return NULL;
+}
+
+/* declared already in the innermost scope? (compiler-made names are exempt) */
+static int scope_has_local(const char *name) {
+  if (name[0] == '_' || !scope_depth) return 0;
+  for (int i = scope_stack[scope_depth - 1]; i < sym_count; i++)
+    if (symbols[i].name && strcmp(symbols[i].name, name) == 0) return 1;
+  return 0;
 }
 
 static Type *scope_lookup(const char *name) {
@@ -146,6 +167,7 @@ typedef struct {
   Type return_type;
   Type param_types[16];
   int param_count;
+  int required_count; /* parameters without a default */
   int is_external_decl;
 } FuncInfo;
 
@@ -153,6 +175,7 @@ typedef struct {
   char *class_name;
   char *field_name;
   Type field_type;
+  int is_private;
 } FieldEntry;
 
 static FuncInfo funcs[4096];
@@ -166,6 +189,7 @@ static const char *enum_type_names[256];
 static const char *tc_class_names[1024];
 static int tc_class_name_count = 0;
 static int enum_type_count = 0;
+static int enum_variant_counts[256];
 
 static const char *tc_module_names[64];
 static int tc_module_count = 0;
@@ -397,6 +421,127 @@ static void tc_check_fn_assign(const ASTNode *at, const Type *want, const Type *
              tc_type_display(want), tc_type_display(got), why);
 }
 
+/* ── nil narrowing ───────────────────────────────────────────────────────
+   Numbers only: `int?` and friends. A local or parameter is non-nil after a
+   test on this path, or after being assigned something non-nil. */
+static int tc_is_maybe_nil(const ASTNode *e) {
+  if (!e) return 0;
+  if (e->type == NODE_LITERAL) return ((const LiteralNode *)e)->lit_type == LIT_NIL;
+  if (!e->resolved_type.nullable) return 0;
+  Type t = e->resolved_type;
+  t.nullable = 0;
+  return tc_type_cat(&t) == TC_CAT_NUM;
+}
+
+static void tc_need_value(const ASTNode *e) {
+  if (!tc_is_maybe_nil(e)) return;
+  if (e->type == NODE_IDENTIFIER)
+    tc_error_hint(e, "compare it with nil first (a global or field must be copied to a local)",
+                  "'%s' may be nil here", ((const IdentifierNode *)e)->name);
+  else
+    tc_error(e, "this value may be nil");
+}
+
+static void tc_narrow_name(const char *name, int nonnil) {
+  Symbol *s = scope_symbol(name);
+  if (s && !s->shared) s->nil_checked = nonnil;
+}
+
+/* record what is known once `c` has evaluated to `truth` */
+static void tc_narrow(const ASTNode *c, int truth) {
+  if (!c) return;
+  if (c->type == NODE_UNARY_OP) {
+    const UnaryOpNode *u = (const UnaryOpNode *)c;
+    if (u->op && !strcmp(u->op, "!")) tc_narrow(u->operand, !truth);
+    return;
+  }
+  if (c->type != NODE_BINARY_OP) return;
+  const BinaryOpNode *b = (const BinaryOpNode *)c;
+  if ((!strcmp(b->op, "&&") && truth) || (!strcmp(b->op, "||") && !truth)) {
+    tc_narrow(b->left, truth);
+    tc_narrow(b->right, truth);
+    return;
+  }
+  int ne = !strcmp(b->op, "!=");
+  if ((!ne && strcmp(b->op, "==")) || ne != truth) return;
+  const ASTNode *id = b->left, *other = b->right;
+  if (id->type == NODE_LITERAL) { id = b->right; other = b->left; }
+  if (id->type == NODE_IDENTIFIER && other->type == NODE_LITERAL && ((const LiteralNode *)other)->lit_type == LIT_NIL)
+    tc_narrow_name(((const IdentifierNode *)id)->name, 1);
+}
+
+typedef struct { int n; char *v; } Flow;
+
+static Flow flow_save(void) {
+  Flow f = { sym_count, malloc(sym_count + 1) };
+  for (int i = 0; i < f.n; i++) f.v[i] = (char)symbols[i].nil_checked;
+  return f;
+}
+static void flow_restore(const Flow *f) {
+  for (int i = 0; i < f->n && i < sym_count; i++) symbols[i].nil_checked = f->v[i];
+}
+/* join: keep only what holds on both paths */
+static void flow_meet(Flow *into, const Flow *other) {
+  for (int i = 0; i < into->n && i < other->n; i++) into->v[i] &= other->v[i];
+}
+
+static void flow_forget_visit(ASTNode *n, void *ud) {
+  (void)ud;
+  if (n->type == NODE_ASSIGN) tc_narrow_name(((AssignNode *)n)->var_name, 0);
+}
+/* a loop can come round again, so drop what its body may overwrite */
+static void flow_forget(ASTNode *cond, ASTNode *post, ASTNode **body, int count) {
+  if (cond) ast_walk(cond, flow_forget_visit, NULL);
+  if (post) ast_walk(post, flow_forget_visit, NULL);
+  for (int i = 0; i < count; i++) ast_walk(body[i], flow_forget_visit, NULL);
+}
+
+static int tc_is_address_type(const Type *t) {
+  return t->kind == TYPE_SIMPLE && t->name && (!strcmp(t->name, "usize") || !strcmp(t->name, "isize"));
+}
+
+static void tc_check_const(const ASTNode *at, const char *name) {
+  Symbol *s = name ? scope_symbol(name) : NULL;
+  if (s && s->is_const) tc_error(at, "cannot assign to const '%s'", name);
+}
+
+/* `val` (already inferred) is stored into / passed as a `want`. */
+static void tc_check_value(ASTNode *val, const Type *want) {
+  if (!val || !want || want->is_fn) return;
+  Type got = val->resolved_type;
+  Type w = *want;
+  int nullable = w.nullable;
+  w.nullable = 0;
+  int a = tc_type_cat(&w);
+  int isnil = val->type == NODE_LITERAL && ((LiteralNode *)val)->lit_type == LIT_NIL;
+  if (a == TC_CAT_NUM && !nullable && !tc_is_address_type(&w)) {
+    if (isnil) { tc_error(val, "cannot use nil as '%s' (declare it '%s?')", tc_type_display(&w), tc_type_display(&w)); return; }
+    tc_need_value(val);
+  }
+  if (want->kind == TYPE_ARRAY && want->elem_type_count > 0 && val->type == NODE_ARRAY_LITERAL) {
+    ArrayLiteralNode *al = (ArrayLiteralNode *)val;
+    for (int i = 0; i < al->elem_count; i++) tc_check_value(al->elements[i], &want->elem_types[0]);
+  }
+  if (isnil) return;
+  if (val->type == NODE_LITERAL && ((LiteralNode *)val)->lit_type == LIT_INT && !strcmp(((LiteralNode *)val)->value, "0"))
+    return; /* 0 is the null pointer */
+  got.nullable = 0;
+  if (tc_is_address_type(&w) || tc_is_address_type(&got)) return;
+  if (a == TC_CAT_FN || got.is_fn) return;
+  if (!tc_args_compatible(&w, &got))
+    tc_error(val, "type mismatch: expected '%s', got '%s'", tc_type_display(&w), tc_type_display(&got));
+}
+
+static void tc_check_args(const ASTNode *at, const char *name, const Type *params, int nparams,
+                          int required, ASTNode **args, int nargs) {
+  if (nparams >= 16) return; /* FuncInfo keeps only the first 16 */
+  if (nargs < required || nargs > nparams) {
+    tc_error(at, "'%s' takes %d argument%s, but %d given", name, nparams, nparams == 1 ? "" : "s", nargs);
+    return;
+  }
+  for (int i = 0; i < nargs; i++) tc_check_value(args[i], &params[i]);
+}
+
 static Type *tc_clone_type(const Type *t) {
   Type *c = malloc(sizeof(Type));
   *c = *t;
@@ -524,7 +669,9 @@ static void lam_visit(ASTNode *n, void *ud) {
   }
 }
 
-static struct { FuncNode *fn; ASTNode **params; int nparams; } tc_pending_lambdas[512];
+static struct { FuncNode *fn; ASTNode **params; int nparams; const char *cls; } tc_pending_lambdas[512];
+static const char *tc_cur_class;
+static const char *tc_lambda_class = NULL; /* class a closure body was written in */
 static int tc_pending_lambda_count = 0;
 static ProgramNode *tc_prog = NULL;
 static int tc_lambda_counter = 0;
@@ -568,6 +715,7 @@ static Type tc_lambda(LambdaNode *ln) {
   if (tc_pending_lambda_count < 512) {
     tc_pending_lambdas[tc_pending_lambda_count].fn = lf;
     tc_pending_lambdas[tc_pending_lambda_count].params = ext;
+    tc_pending_lambdas[tc_pending_lambda_count].cls = tc_cur_class;
     tc_pending_lambdas[tc_pending_lambda_count++].nparams = ln->param_count + ncap;
   }
   register_func(lf->name, lf->return_type, lf->params, lf->param_count, 0);
@@ -579,6 +727,8 @@ static Type tc_lambda(LambdaNode *ln) {
   return make_fn_type(pts, ln->param_count, ln->ret);
 }
 static void infer_stmt(ASTNode *node);
+static int tc_has_break(ASTNode **body, int n);
+static int tc_leaves(ASTNode **body, int n);
 
 /* The type the surrounding context wants the next expression to have; only a
    tuple literal looks at it (so `return (1, nil)` builds the function's declared
@@ -589,7 +739,12 @@ static const Type *tc_expect = NULL;
 static Type tc_cur_ret;
 static int tc_have_ret = 0;
 /* class whose method body is being checked (NULL outside methods) */
-static const char *tc_cur_class = NULL;
+
+static void tc_check_private(const ASTNode *at, const FieldEntry *fe) {
+  const char *in = tc_cur_class ? tc_cur_class : tc_lambda_class;
+  if (fe->is_private && (!in || strcmp(in, fe->class_name)))
+    tc_error(at, "field '%s' of '%s' is private", fe->field_name, fe->class_name);
+}
 
 static int tc_is_tuple_name(const char *n) { return n && strncmp(n, "__tuple_of_", 11) == 0; }
 
@@ -642,7 +797,7 @@ static const TCExternalField *ext_field_find(const char *class_name, const char 
    here than falsely reporting the symbol as undefined. */
 static Type ext_type(const TCExternal *e) {
   if (!e || !e->type_name || !e->type_name[0])
-    return make_simple_type("int", 0);
+    return unknown_type();
   return make_simple_type((char *)e->type_name, 0);
 }
 
@@ -703,6 +858,13 @@ static void suggest_method(const char *cls, const char *name, char *hint, size_t
   did_you_mean_hint(sg_result(&s), hint, n);
 }
 
+static void tc_need_compound(const ASTNode *at, const CompoundAssignNode *ca) {
+  Symbol *s = scope_symbol(ca->var_name);
+  if (s && s->type.nullable && !s->nil_checked && tc_type_cat(&s->type) == TC_CAT_NUM)
+    tc_error(at, "'%s' may be nil here", ca->var_name);
+  tc_need_value(ca->value);
+}
+
 static Type infer_expr(ASTNode *node) {
   if (!node)
     return unknown_type();
@@ -741,6 +903,7 @@ static Type infer_expr(ASTNode *node) {
     } else {
       for (int i = 0; i < tn->elem_count; i++) {
         const Type *want = mono_tuple_elem(cls, i);
+        if (want && !want->nullable) tc_need_value(tn->elems[i]);
         if (want && !tc_args_compatible(want, &elems[i]))
           tc_error(tn->elems[i], "tuple element %d has type '%s', expected '%s'", i + 1,
                    tc_type_display(&elems[i]), tc_type_display(want));
@@ -844,6 +1007,10 @@ static Type infer_expr(ASTNode *node) {
     Type *t = scope_lookup(id->name);
     if (t) {
       result = *t;
+      if (scope_symbol(id->name)->nil_checked) {
+        Type plain = result; plain.nullable = 0;
+        if (tc_type_cat(&plain) == TC_CAT_NUM) result = plain;
+      }
     } else {
       const TCExternal *ev = ext_find(id->name, TC_EXT_VAR);
       const TCExternal *em = ev ? NULL : ext_find(id->name, TC_EXT_MODULE);
@@ -864,10 +1031,20 @@ static Type infer_expr(ASTNode *node) {
   case NODE_BINARY_OP: {
     BinaryOpNode *bn = (BinaryOpNode *)node;
     Type left = infer_expr(bn->left);
-    Type right = infer_expr(bn->right);
-    (void)right;
+    Flow before = flow_save();
+    if (!strcmp(bn->op, "&&")) tc_narrow(bn->left, 1);
+    if (!strcmp(bn->op, "||")) tc_narrow(bn->left, 0);
+    infer_expr(bn->right);
+    flow_restore(&before);
+    free(before.v);
+    Type right = bn->right ? bn->right->resolved_type : unknown_type();
     const char *op = bn->op;
     if (!bn->overload && tc_overload_call(bn, left, right, &result)) break;
+    char spaced[32];
+    if (strstr(" + - * / % < > <= >= & | ^ << >> ", (snprintf(spaced, sizeof spaced, " %s ", op), spaced))) {
+      tc_need_value(bn->left);
+      tc_need_value(bn->right);
+    }
     if (strcmp(op, "==") == 0 || strcmp(op, "!=") == 0 ||
         strcmp(op, "<") == 0 || strcmp(op, ">") == 0 || strcmp(op, "<=") == 0 ||
         strcmp(op, ">=") == 0 || strcmp(op, "&&") == 0 ||
@@ -907,6 +1084,7 @@ static Type infer_expr(ASTNode *node) {
       }
       result = left;
     }
+    if (strcmp(op, "cast")) result.nullable = 0; /* operands were required to be values */
 
     break;
   }
@@ -915,12 +1093,21 @@ static Type infer_expr(ASTNode *node) {
     UnaryOpNode *un = (UnaryOpNode *)node;
     Type operand = infer_expr(un->operand);
     if (tc_unary_overload(un, operand, &result)) break;
+    if (un->op && (!strcmp(un->op, "++") || !strcmp(un->op, "--")) && un->operand->type == NODE_IDENTIFIER)
+      tc_check_const(node, ((IdentifierNode *)un->operand)->name);
+    if (un->op && (!strcmp(un->op, "++") || !strcmp(un->op, "--") || !strcmp(un->op, "-") || !strcmp(un->op, "~")))
+      tc_need_value(un->operand);
     if (un->op && strcmp(un->op, "!") == 0)
       result = make_simple_type("bool", 0);
     else if (un->op && strcmp(un->op, "addrof") == 0) {
       if (!un->operand || un->operand->type != NODE_IDENTIFIER)
         tc_error(node, "'&' can only take the address of a variable");
       result = make_ref_type(infer_expr(un->operand));
+      if (un->operand && un->operand->type == NODE_IDENTIFIER) {
+        /* writes through the pointer are invisible here: stop narrowing it */
+        Symbol *s = scope_symbol(((IdentifierNode *)un->operand)->name);
+        if (s) { s->shared = 1; s->nil_checked = 0; }
+      }
     }
     else if (un->op && strcmp(un->op, "deref") == 0) {
       if (operand.kind == TYPE_SIMPLE && operand.name &&
@@ -955,6 +1142,12 @@ static Type infer_expr(ASTNode *node) {
       const char *inst = mono_instantiate_class_inferred(nn->class_name, argt, argc, err, sizeof err);
       if (!inst) { tc_error(node, "%s", err[0] ? err : "cannot instantiate generic class"); break; }
       nn->class_name = strdup(inst);
+    }
+    {
+      char ctor[256];
+      snprintf(ctor, sizeof ctor, "%s__ctor", nn->class_name);
+      FuncInfo *ci = func_lookup(ctor);
+      if (ci) tc_check_args(node, nn->class_name, ci->param_types, ci->param_count, ci->param_count, nn->args, nn->arg_count);
     }
     result = make_simple_type(nn->class_name, 0);
     break;
@@ -1154,6 +1347,7 @@ static Type infer_expr(ASTNode *node) {
         } else {
           for (int i = 0; i < fc->arg_count; i++) {
             Type at = fc->args[i]->resolved_type;
+            if (!vt->elem_types[i].nullable) tc_need_value(fc->args[i]);
             if (!tc_args_compatible(&vt->elem_types[i], &at))
               tc_error(fc->args[i], "argument %d of call through '%s' has type '%s', expected '%s'",
                        i + 1, fc->name, tc_type_display(&at), tc_type_display(&vt->elem_types[i]));
@@ -1166,6 +1360,8 @@ static Type infer_expr(ASTNode *node) {
       const TCExternal *ef = fi ? NULL : ext_find(fc->name, TC_EXT_FUNC);
       if (fi) {
         result = fi->return_type;
+        if (!fi->is_external_decl && !mono_is_generic_func(fc->name) && !strstr(fc->name, "_of_"))
+          tc_check_args(node, fc->name, fi->param_types, fi->param_count, fi->required_count, fc->args, fc->arg_count);
         for (int i = 0; i < fc->arg_count && i < fi->param_count; i++) {
           if (fi->param_types[i].is_fn)
             tc_check_fn_assign(fc->args[i], &fi->param_types[i], &fc->args[i]->resolved_type);
@@ -1211,6 +1407,7 @@ static Type infer_expr(ASTNode *node) {
         FuncInfo *fi = func_lookup(mangled);
         if (fi) {
           result = fi->return_type;
+          tc_check_args(node, mc->method, fi->param_types, fi->param_count, fi->required_count, mc->args, mc->arg_count);
         } else {
           tc_error(node, "no function '%s' in module '%s'", mc->method, obj_name);
         }
@@ -1258,6 +1455,7 @@ static Type infer_expr(ASTNode *node) {
         } else {
           for (int i = 0; i < mc->arg_count; i++) {
             Type at = mc->args[i]->resolved_type;
+            if (!vt->elem_types[i].nullable) tc_need_value(mc->args[i]);
             if (!tc_args_compatible(&vt->elem_types[i], &at))
               tc_error(mc->args[i], "argument %d of call through '%s' has type '%s', expected '%s'",
                        i + 1, mc->method, tc_type_display(&at), tc_type_display(&vt->elem_types[i]));
@@ -1266,6 +1464,7 @@ static Type infer_expr(ASTNode *node) {
         result = vt->fn_ret ? *vt->fn_ret : make_simple_type("int", 0);
       } else if (fi) {
         result = fi->return_type;
+        tc_check_args(node, mc->method, fi->param_types, fi->param_count, fi->param_count, mc->args, mc->arg_count);
       } else {
         /* UFCS fallback: `x.method(args)` where `method` isn't a real
            ClassName method (e.g. builtin types like str have no class of
@@ -1282,6 +1481,7 @@ static Type infer_expr(ASTNode *node) {
         } else if (ufcs && ufcs->param_count == mc->arg_count + 1) {
           result = ufcs->return_type;
           mc->is_ufcs = 1;
+          for (int i = 0; i < mc->arg_count && i + 1 < 16; i++) tc_check_value(mc->args[i], &ufcs->param_types[i + 1]);
         } else if (eu) {
           result = ext_type(eu);
           mc->is_ufcs = 1;
@@ -1293,6 +1493,7 @@ static Type infer_expr(ASTNode *node) {
         }
       }
     } else if (mc->method && obj_type.kind == TYPE_ARRAY) {
+      if (!strcmp(mc->method, "push") && mc->arg_count == 1 && obj_type.elem_type_count > 0 && !obj_type.elem_types[0].nullable) tc_need_value(mc->args[0]);
       if (strcmp(mc->method, "push") == 0 || strcmp(mc->method, "pop") == 0 ||
           strcmp(mc->method, "len") == 0 || strcmp(mc->method, "cap") == 0) {
         result = make_simple_type("int", 0);
@@ -1340,6 +1541,7 @@ static Type infer_expr(ASTNode *node) {
       } else {
         FieldEntry *fe = field_lookup(obj_type.name, ma->member);
         if (fe) {
+          tc_check_private(node, fe);
           result = fe->field_type;
         } else {
           const TCExternalField *ef = ext_field_find(obj_type.name, ma->member);
@@ -1385,6 +1587,7 @@ static Type infer_expr(ASTNode *node) {
     IndexNode *in_node = (IndexNode *)node;
     Type obj_type = infer_expr(in_node->object);
     infer_expr(in_node->index);
+    tc_need_value(in_node->index);
     if (obj_type.kind == TYPE_ARRAY && obj_type.elem_type_count > 0)
       result = obj_type.elem_types[0];
     else if (obj_type.kind == TYPE_SIMPLE && obj_type.name && strcmp(obj_type.name, "str") == 0)
@@ -1400,12 +1603,19 @@ static Type infer_expr(ASTNode *node) {
   case NODE_ASSIGN: {
     AssignNode *as = (AssignNode *)node;
     result = infer_expr(as->value);
+    tc_check_const(node, as->var_name);
+    {
+      Type *dst = scope_lookup(as->var_name);
+      if (dst) { tc_check_value(as->value, dst); tc_narrow_name(as->var_name, !tc_is_maybe_nil(as->value)); }
+    }
     break;
   }
 
   case NODE_COMPOUND_ASSIGN: {
     CompoundAssignNode *ca = (CompoundAssignNode *)node;
     result = infer_expr(ca->value);
+    tc_check_const(node, ca->var_name);
+    tc_need_compound(node, ca);
     tc_compound_overload(ca);
     break;
   }
@@ -1415,9 +1625,16 @@ static Type infer_expr(ASTNode *node) {
        (a bare `nil` arm has no name of its own, so prefer the other one). */
     TernaryNode *tn = (TernaryNode *)node;
     infer_expr(tn->cond);
+    Flow before = flow_save();
+    tc_narrow(tn->cond, 1);
     Type tt = infer_expr(tn->then_expr);
+    flow_restore(&before);
+    tc_narrow(tn->cond, 0);
     Type et = infer_expr(tn->else_expr);
+    flow_restore(&before);
+    free(before.v);
     result = (tt.name || tt.kind != TYPE_SIMPLE) ? tt : et;
+    if (tc_is_maybe_nil(tn->then_expr) || tc_is_maybe_nil(tn->else_expr)) result.nullable = 1;
     break;
   }
 
@@ -1427,8 +1644,11 @@ static Type infer_expr(ASTNode *node) {
 
   case NODE_STRUCT_LITERAL: {
     StructLiteralNode *sl = (StructLiteralNode *)node;
-    for (int i = 0; i < sl->field_count; i++)
+    for (int i = 0; i < sl->field_count; i++) {
       infer_expr(sl->field_values[i]);
+      FieldEntry *fe = field_lookup(sl->class_name, sl->field_names[i]);
+      if (fe) tc_check_value(sl->field_values[i], &fe->field_type);
+    }
     result = make_simple_type(sl->class_name, 0);
     break;
   }
@@ -1441,6 +1661,22 @@ static Type infer_expr(ASTNode *node) {
   return result;
 }
 
+
+/* a comparable spelling of a constant case label */
+static int tc_case_key(ASTNode *v, char *buf, size_t n) {
+  if (!v) return 0;
+  if (v->type == NODE_LITERAL) {
+    snprintf(buf, n, "%d:%s", (int)((LiteralNode *)v)->lit_type, ((LiteralNode *)v)->value);
+    return 1;
+  }
+  if (v->type == NODE_MEMBER_ACCESS) {
+    MemberAccessNode *m = (MemberAccessNode *)v;
+    if (!m->object || m->object->type != NODE_IDENTIFIER) return 0;
+    snprintf(buf, n, "%s.%s", ((IdentifierNode *)m->object)->name, m->member);
+    return 1;
+  }
+  return 0;
+}
 
 static void infer_stmt(ASTNode *node) {
   if (!node)
@@ -1480,6 +1716,7 @@ static void infer_stmt(ASTNode *node) {
     if (decl_type.name && strcmp(decl_type.name, "auto") == 0 && decl_type.kind == TYPE_SIMPLE &&
         init_type.kind == TYPE_SIMPLE && init_type.name) {
       if (init_type.is_fn || tc_is_tuple_name(init_type.name)) adopt = 1;
+      else if (tc_is_maybe_nil(vd->initializer)) adopt = 1;
       /* `b := new Box(1)` is `Box b = new Box(1)` */
       else if (vd->initializer && vd->initializer->type == NODE_NEW) adopt = 1;
       /* `v, err := f();` -> v := __tupN._0: give each name its element's type */
@@ -1494,7 +1731,11 @@ static void infer_stmt(ASTNode *node) {
       decl_type = init_type;
       vd->var_type = init_type;
     }
+    if (vd->initializer && !adopt) tc_check_value(vd->initializer, &decl_type);
+    if (scope_has_local(vd->var_name))
+      tc_error(node, "'%s' is already declared in this scope", vd->var_name);
     scope_define(vd->var_name, decl_type);
+    if (vd->initializer) tc_narrow_name(vd->var_name, !tc_is_maybe_nil(vd->initializer));
     node->resolved_type = decl_type;
     break;
   }
@@ -1503,13 +1744,21 @@ static void infer_stmt(ASTNode *node) {
     AssignNode *as = (AssignNode *)node;
     Type vt_ = infer_expr(as->value);
     Type *dst = scope_lookup(as->var_name);
-    if (dst) tc_check_fn_assign(node, dst, &vt_);
+    tc_check_const(node, as->var_name);
+    if (dst && dst->kind == TYPE_MULTI) node->resolved_type = *dst; /* lower.c boxes the value */
+    if (dst) {
+      tc_check_fn_assign(node, dst, &vt_);
+      tc_check_value(as->value, dst);
+      tc_narrow_name(as->var_name, !tc_is_maybe_nil(as->value));
+    }
     break;
   }
 
   case NODE_COMPOUND_ASSIGN: {
     CompoundAssignNode *ca = (CompoundAssignNode *)node;
     infer_expr(ca->value);
+    tc_check_const(node, ca->var_name);
+    tc_need_compound(node, ca);
     tc_compound_overload(ca);
     break;
   }
@@ -1519,16 +1768,22 @@ static void infer_stmt(ASTNode *node) {
     if (ret->value) {
       if (tc_have_ret) tc_expect = &tc_cur_ret;
       infer_expr(ret->value);
+      if (tc_have_ret) tc_check_value(ret->value, &tc_cur_ret);
     }
     break;
   }
 
   case NODE_DEFER: {
     DeferNode *dn = (DeferNode *)node;
+    /* runs at function exit, when earlier tests may no longer hold */
+    Flow before = flow_save();
+    for (int i = 0; i < sym_count; i++) symbols[i].nil_checked = 0;
     scope_push();
     for (int i = 0; i < dn->body_count; i++)
       infer_stmt(dn->body[i]);
     scope_pop();
+    flow_restore(&before);
+    free(before.v);
     break;
   }
 
@@ -1547,26 +1802,46 @@ static void infer_stmt(ASTNode *node) {
   case NODE_IF: {
     IfNode *nd = (IfNode *)node;
     infer_expr(nd->condition);
+    Flow before = flow_save();
+    tc_narrow(nd->condition, 1);
     scope_push();
     for (int i = 0; i < nd->then_count; i++)
       infer_stmt(nd->then_body[i]);
     scope_pop();
-    if (nd->else_body && nd->else_count > 0) {
-      scope_push();
-      for (int i = 0; i < nd->else_count; i++)
-        infer_stmt(nd->else_body[i]);
-      scope_pop();
+    Flow then_end = flow_save();
+    flow_restore(&before);
+    tc_narrow(nd->condition, 0);
+    scope_push();
+    for (int i = 0; i < nd->else_count; i++)
+      infer_stmt(nd->else_body[i]);
+    scope_pop();
+    /* a branch that leaves contributes nothing to the code after the if */
+    if (!tc_leaves(nd->then_body, nd->then_count)) {
+      if (!tc_leaves(nd->else_body, nd->else_count)) {
+        Flow else_end = flow_save();
+        flow_meet(&then_end, &else_end);
+        free(else_end.v);
+      }
+      flow_restore(&then_end);
     }
+    free(before.v);
+    free(then_end.v);
     break;
   }
 
   case NODE_WHILE: {
     WhileNode *nd = (WhileNode *)node;
+    flow_forget(nd->condition, NULL, nd->body, nd->body_count);
     infer_expr(nd->condition);
+    Flow before = flow_save();
+    tc_narrow(nd->condition, 1);
     scope_push();
     for (int i = 0; i < nd->body_count; i++)
       infer_stmt(nd->body[i]);
     scope_pop();
+    flow_restore(&before);
+    free(before.v);
+    if (!tc_has_break(nd->body, nd->body_count)) tc_narrow(nd->condition, 0);
     break;
   }
 
@@ -1575,12 +1850,21 @@ static void infer_stmt(ASTNode *node) {
     scope_push();
     if (nd->init)
       infer_stmt(nd->init);
+    flow_forget(nd->condition, nd->post, nd->body, nd->body_count);
     if (nd->condition)
       infer_expr(nd->condition);
-    if (nd->post)
-      infer_stmt(nd->post);
+    Flow before = flow_save();
+    tc_narrow(nd->condition, 1);
+    scope_push();
     for (int i = 0; i < nd->body_count; i++)
       infer_stmt(nd->body[i]);
+    scope_pop();
+    flow_forget(NULL, NULL, nd->body, nd->body_count);
+    if (nd->post)
+      infer_stmt(nd->post);
+    flow_restore(&before);
+    free(before.v);
+    if (!tc_has_break(nd->body, nd->body_count)) tc_narrow(nd->condition, 0);
     scope_pop();
     break;
   }
@@ -1591,11 +1875,20 @@ static void infer_stmt(ASTNode *node) {
     Type elem_type = unknown_type();
     if (coll_type.kind == TYPE_ARRAY && coll_type.elem_type_count > 0)
       elem_type = coll_type.elem_types[0];
+    else if (coll_type.kind == TYPE_SIMPLE && coll_type.name && !strcmp(coll_type.name, "str")) {
+      elem_type = make_simple_type("int", 0); /* the bytes, as s[i] */
+      if (fi->use_ref) tc_error(node, "cannot iterate over a str by reference");
+    } else if (tc_type_cat(&coll_type) == TC_CAT_NUM || tc_type_cat(&coll_type) == TC_CAT_CLASS)
+      tc_error(node, "cannot iterate over a '%s'", tc_type_display(&coll_type));
+    flow_forget(NULL, NULL, fi->body, fi->body_count);
+    Flow before = flow_save();
     scope_push();
     scope_define(fi->var_name, elem_type);
     for (int i = 0; i < fi->body_count; i++)
       infer_stmt(fi->body[i]);
     scope_pop();
+    flow_restore(&before);
+    free(before.v);
     break;
   }
 
@@ -1609,9 +1902,11 @@ static void infer_stmt(ASTNode *node) {
 
   case NODE_INDEX_ASSIGN: {
     IndexAssignNode *ia = (IndexAssignNode *)node;
-    infer_expr(ia->object);
+    Type ot = infer_expr(ia->object);
     infer_expr(ia->index);
+    tc_need_value(ia->index);
     infer_expr(ia->value);
+    if (ot.kind == TYPE_ARRAY && ot.elem_type_count > 0 && !ot.elem_types[0].nullable) tc_need_value(ia->value);
     break;
   }
 
@@ -1621,6 +1916,10 @@ static void infer_stmt(ASTNode *node) {
     if (ma->object)
       ot = infer_expr(ma->object);
     infer_expr(ma->value);
+    if (ot.kind == TYPE_SIMPLE && ot.name && ma->member) {
+      FieldEntry *fe = field_lookup(ot.name, ma->member);
+      if (fe) { tc_check_private(node, fe); tc_check_value(ma->value, &fe->field_type); }
+    }
     /* assigning to a field that doesn't exist used to warn at lowering and silently drop the store */
     if (ma->object && ot.kind == TYPE_SIMPLE && ot.name && ma->member &&
         strcmp(ot.name, "array") != 0 && strcmp(ot.name, "multi") != 0 &&
@@ -1637,17 +1936,38 @@ static void infer_stmt(ASTNode *node) {
   case NODE_SWITCH: {
     SwitchNode *sw = (SwitchNode *)node;
     infer_expr(sw->subject);
+    Flow before = flow_save(), after = {0, NULL};
+    int has_default = 0;
     for (int i = 0; i < sw->case_count; i++) {
       SwitchCaseNode *arm = sw->cases[i];
       if (!arm)
         continue;
-      if (!arm->is_default && arm->value)
+      if (!arm->is_default && arm->value) {
         infer_expr(arm->value);
+        char a[256], b[256];
+        if (tc_case_key(arm->value, a, sizeof a))
+          for (int j = 0; j < i; j++)
+            if (sw->cases[j] && !sw->cases[j]->is_default && tc_case_key(sw->cases[j]->value, b, sizeof b) && !strcmp(a, b)) {
+              tc_error(arm->value, "duplicate case value");
+              break;
+            }
+      }
+      flow_restore(&before);
+      has_default |= arm->is_default;
       scope_push();
       for (int b = 0; b < arm->body_count; b++)
         infer_stmt(arm->body[b]);
       scope_pop();
+      if (!tc_leaves(arm->body, arm->body_count)) {
+        Flow end = flow_save();
+        if (!after.v) after = end;
+        else { flow_meet(&after, &end); free(end.v); }
+      }
     }
+    if (after.v && !has_default) flow_meet(&after, &before);
+    flow_restore(after.v ? &after : &before);
+    free(after.v);
+    free(before.v);
     break;
   }
 
@@ -1656,9 +1976,17 @@ static void infer_stmt(ASTNode *node) {
      * current scope so subsequent references don't produce "undefined variable"
      * errors.  The lowering pass will hoist it to .data with a mangled label. */
     StaticVarNode *sv = (StaticVarNode *)node;
-    if (sv->initializer)
+    if (sv->initializer) {
       infer_expr(sv->initializer);
+      tc_check_value(sv->initializer, &sv->var_type);
+      if (ast_needs_runtime_init(sv->initializer))
+        tc_error(node, "a static inside a function needs a constant initializer");
+    }
+    if (scope_has_local(sv->var_name))
+      tc_error(node, "'%s' is already declared in this scope", sv->var_name);
     scope_define(sv->var_name, sv->var_type);
+    symbols[sym_count - 1].is_const = sv->is_const;
+    symbols[sym_count - 1].shared = 1;
     node->resolved_type = sv->var_type;
     break;
   }
@@ -1701,8 +2029,10 @@ static void infer_function(ASTNode **params, int param_count, ASTNode **body,
       if (!fields[i].class_name || !fields[i].field_name) continue;
       if (strcmp(fields[i].class_name, class_name) != 0) continue;
       scope_define(fields[i].field_name, fields[i].field_type);
+      symbols[sym_count - 1].shared = 1;
     }
   }
+  scope_push();
   for (int i = 0; i < param_count; i++) {
     if (!params[i])
       continue;
@@ -1712,9 +2042,116 @@ static void infer_function(ASTNode **params, int param_count, ASTNode **body,
   for (int i = 0; i < body_count; i++)
     infer_stmt(body[i]);
   scope_pop();
+  scope_pop();
   tc_cur_ret = saved_ret; tc_have_ret = saved_have; tc_cur_class = saved_class;
 }
 
+
+/* does `break` in these statements leave the enclosing loop? */
+static int tc_has_break(ASTNode **body, int n) {
+  for (int i = 0; i < n; i++) {
+    ASTNode *s = body[i];
+    if (!s) continue;
+    if (s->type == NODE_BREAK) return 1;
+    if (s->type == NODE_IF) {
+      IfNode *f = (IfNode *)s;
+      if (tc_has_break(f->then_body, f->then_count) || tc_has_break(f->else_body, f->else_count)) return 1;
+    } else if (s->type == NODE_UNSAFE) {
+      UnsafeBlockNode *u = (UnsafeBlockNode *)s;
+      if (tc_has_break(u->body, u->body_count)) return 1;
+    } else if (s->type == NODE_SWITCH) {
+      SwitchNode *w = (SwitchNode *)s;
+      for (int c = 0; c < w->case_count; c++)
+        if (tc_has_break(w->cases[c]->body, w->cases[c]->body_count)) return 1;
+    }
+  }
+  return 0;
+}
+
+static int tc_is_true(ASTNode *c) {
+  return !c || (c->type == NODE_LITERAL && ((LiteralNode *)c)->lit_type == LIT_BOOL &&
+                !strcmp(((LiteralNode *)c)->value, "true"));
+}
+
+/* can control never fall off the end of these statements? */
+static int tc_always_returns(ASTNode **body, int n) {
+  for (int i = 0; i < n; i++) {
+    ASTNode *s = body[i];
+    if (!s) continue;
+    switch (s->type) {
+    case NODE_RETURN: case NODE_ASM_BLOCK: return 1;
+    case NODE_FUNC_CALL: {
+      const char *f = ((FuncCallNode *)s)->name;
+      if (f && (!strcmp(f, "panic") || !strcmp(f, "exit") || !strcmp(f, "halt") ||
+                !strcmp(f, "sysret") || !strcmp(f, "iret"))) return 1;
+      break;
+    }
+    case NODE_IF: {
+      IfNode *f = (IfNode *)s;
+      if (f->else_count > 0 && tc_always_returns(f->then_body, f->then_count) &&
+          tc_always_returns(f->else_body, f->else_count)) return 1;
+      break;
+    }
+    case NODE_UNSAFE: {
+      UnsafeBlockNode *u = (UnsafeBlockNode *)s;
+      if (tc_always_returns(u->body, u->body_count)) return 1;
+      break;
+    }
+    case NODE_WHILE: {
+      WhileNode *w = (WhileNode *)s;
+      if (tc_is_true(w->condition) && !tc_has_break(w->body, w->body_count)) return 1;
+      break;
+    }
+    case NODE_FOR: {
+      ForNode *f = (ForNode *)s;
+      if (tc_is_true(f->condition) && !tc_has_break(f->body, f->body_count)) return 1;
+      break;
+    }
+    case NODE_SWITCH: {
+      SwitchNode *w = (SwitchNode *)s;
+      int def = 0, all = w->case_count > 0;
+      for (int c = 0; c < w->case_count; c++) {
+        def |= w->cases[c]->is_default;
+        all &= tc_always_returns(w->cases[c]->body, w->cases[c]->body_count);
+      }
+      /* every variant listed (duplicates are rejected) counts like a default */
+      if (all && !def && w->cases[0]->value && w->cases[0]->value->type == NODE_MEMBER_ACCESS) {
+        ASTNode *o = ((MemberAccessNode *)w->cases[0]->value)->object;
+        if (o && o->type == NODE_IDENTIFIER)
+          for (int e = 0; e < enum_type_count; e++)
+            if (!strcmp(enum_type_names[e], ((IdentifierNode *)o)->name))
+              def = w->case_count == enum_variant_counts[e];
+      }
+      if (def && all) return 1;
+      break;
+    }
+    default: break;
+    }
+  }
+  return 0;
+}
+
+/* does control never reach the statement after these? */
+static int tc_leaves(ASTNode **body, int n) {
+  for (int i = 0; i < n; i++) {
+    ASTNode *st = body[i];
+    if (!st) continue;
+    if (st->type == NODE_BREAK || st->type == NODE_CONTINUE) return 1;
+    if (st->type == NODE_IF) {
+      IfNode *f = (IfNode *)st;
+      if (f->else_count > 0 && tc_leaves(f->then_body, f->then_count) && tc_leaves(f->else_body, f->else_count)) return 1;
+    } else if (tc_always_returns(&body[i], 1)) return 1;
+  }
+  return 0;
+}
+
+static void tc_check_returns(const char *name, Type ret, ASTNode **body, int n, int naked) {
+  if (naked || n <= 0 || !strcmp(name, "main")) return;
+  if (ret.kind == TYPE_SIMPLE && (!ret.name || !strcmp(ret.name, "void"))) return;
+  if (tc_always_returns(body, n)) return;
+  if (ret.nullable) tc_warn(body[n - 1], "'%s' can reach its end, which returns nil without saying so", name);
+  else tc_error(body[n - 1], "'%s' can reach its end without returning a value", name);
+}
 
 static void register_func(const char *name, Type return_type, ASTNode **params,
                           int param_count, int is_external_decl) {
@@ -1725,8 +2162,10 @@ static void register_func(const char *name, Type return_type, ASTNode **params,
   fi->return_type = return_type;
   fi->param_count = param_count < 16 ? param_count : 16;
   fi->is_external_decl = is_external_decl;
+  fi->required_count = 0;
   for (int i = 0; i < fi->param_count; i++) {
     if (params && params[i]) {
+      if (!((VarDeclNode *)params[i])->initializer) fi->required_count = i + 1;
       VarDeclNode *p = (VarDeclNode *)params[i];
       fi->param_types[i] = p->var_type;
     } else {
@@ -1795,12 +2234,13 @@ int tc_func_is_external_decl(const char *name) {
 }
 
 static void register_field(const char *class_name, const char *fname,
-                           Type ftype) {
+                           Type ftype, int is_private) {
   if (field_count >= 1024)
     return;
   fields[field_count].class_name = (char *)class_name;
   fields[field_count].field_name = (char *)fname;
   fields[field_count].field_type = ftype;
+  fields[field_count].is_private = is_private;
   field_count++;
 }
 
@@ -1826,7 +2266,7 @@ static void register_class_decl(ClassNode *cn) {
     if (!cn->fields[f])
       continue;
     FieldNode *fld = cn->fields[f];
-    register_field(cn->name, fld->name, fld->field_type);
+    register_field(cn->name, fld->name, fld->field_type, fld->is_private || (cn->has_ctor && !fld->is_public));
   }
   for (int m = 0; m < cn->method_count; m++) {
     if (!cn->methods[m])
@@ -1898,6 +2338,8 @@ void typecheck(ProgramNode *program, const char *filename) {
     if (d->type == NODE_STATIC_VAR) {
       StaticVarNode *sv = (StaticVarNode *)d;
       scope_define(sv->var_name, sv->var_type);
+      symbols[sym_count - 1].is_const = sv->is_const;
+      symbols[sym_count - 1].shared = 1;
       continue;
     }
 
@@ -1914,7 +2356,10 @@ void typecheck(ProgramNode *program, const char *filename) {
     if (d->type == NODE_ENUM) {
       EnumNode *en = (EnumNode *)d;
       if (enum_type_count < 64)
+      {
+        enum_variant_counts[enum_type_count] = en->variant_count;
         enum_type_names[enum_type_count++] = en->name;
+      }
     }
 
     if (d->type == NODE_FUNC) {
@@ -1969,8 +2414,10 @@ void typecheck(ProgramNode *program, const char *filename) {
 
     if (d->type == NODE_STATIC_VAR) {
       StaticVarNode *sv = (StaticVarNode *)d;
-      if (sv->initializer)
+      if (sv->initializer) {
         infer_expr(sv->initializer);
+        tc_check_value(sv->initializer, &sv->var_type);
+      }
       continue;
     }
 
@@ -1978,6 +2425,7 @@ void typecheck(ProgramNode *program, const char *filename) {
       FuncNode *fn = (FuncNode *)d;
       infer_function(fn->params, fn->param_count, fn->body, fn->body_count,
                      fn->return_type, NULL);
+      tc_check_returns(fn->name, fn->return_type, fn->body, fn->body_count, fn->is_naked);
     }
 
     if (d->type == NODE_CLASS) {
@@ -1992,6 +2440,7 @@ void typecheck(ProgramNode *program, const char *filename) {
         MethodNode *mn = cn->methods[m];
         infer_function(mn->params, mn->param_count, mn->body, mn->body_count,
                        mn->return_type, cn->name);
+        tc_check_returns(mn->name, mn->return_type, mn->body, mn->body_count, mn->is_naked);
       }
     }
 
@@ -2003,6 +2452,7 @@ void typecheck(ProgramNode *program, const char *filename) {
         if (!fn) continue;
         infer_function(fn->params, fn->param_count, fn->body, fn->body_count,
                        fn->return_type, NULL);
+        tc_check_returns(fn->name, fn->return_type, fn->body, fn->body_count, fn->is_naked);
       }
       tc_current_module = NULL;
     }
@@ -2017,8 +2467,10 @@ void typecheck(ProgramNode *program, const char *filename) {
       i++;
     } else {
       FuncNode *lf = tc_pending_lambdas[j].fn;
+      tc_lambda_class = tc_pending_lambdas[j].cls;
       infer_function(tc_pending_lambdas[j].params, tc_pending_lambdas[j].nparams, lf->body,
                      lf->body_count, lf->return_type, NULL);
+      tc_lambda_class = NULL;
       j++;
     }
   }

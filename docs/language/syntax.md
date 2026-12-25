@@ -229,13 +229,6 @@ to `arena_init` at entry and `arena_free` right before every `return`; `naked`
 functions opt out of that entirely (see `stdlib/mem.hy`'s comment block for why the
 arena allocator itself has to be `naked`).
 
-That `arena_free` call has a real, verified consequence:
-**[calling another function and using its result any later than the immediately following statement is unreliable in a non-`naked` function](known-limitations.md#a-function-calls-result-does-not-reliably-survive-a-later-call-in-the-same-function)**
-— including simply returning it — because the cleanup call clobbers the scratch
-register the value was sitting in. This is the most impactful item in
-[Known Limitations](known-limitations.md); read it before writing anything beyond a
-toy example.
-
 Parameters are a comma-separated `type IDENTIFIER` list, optionally with defaults on the
 trailing ones; there are no variadic parameters.
 
@@ -379,6 +372,8 @@ public class Player {
 - Fields default to **private** when written with no modifier (`type name;`);
   `public type name;` and `private type name;` are both explicit spellings of the
   public/private cases respectively.
+  A class without a constructor is a by-value struct: its unmarked fields are readable
+  anywhere, and only an explicit `private` restricts one.
 - A constructor is written as a method whose body sits inside the class — by
   convention, and in every real example in this codebase, named the same as the
   class. (The grammar itself doesn't check that the name matches the class; it just
@@ -476,11 +471,7 @@ multi<int | str> u = 42;
 int tag = u.tag;       // which alternative is active (0-based)
 ```
 
-Array literals, indexing (read via `expr[expr]`, write via `expr[expr] = expr;`),
-`.len`/`.cap`/`.push()`/`.pop()`, and `multi`'s `.tag`/`.value` all parse and
-typecheck. They currently fail to **link** — the runtime helper functions they lower
-to don't exist yet anywhere in the codebase. See
-[Known Limitations](known-limitations.md).
+`for (c in s)` over a `str` visits its bytes as `int`s.
 
 ## Pointers, References, Casting, and Memory Safety
 
@@ -696,9 +687,32 @@ Registers a C header for the FFI/vendor system to pull in. The fuller FFI story
 
 ## Error Handling
 
-Covered in full in [Error Handling](error-handling.md), including current status —
-`Error?` as a return type works; constructing and inspecting an actual error
-(`Err(...)`, `.message()`, `.code()`) currently fails to link, same as `panic(...)`.
+Covered in full in [Error Handling](error-handling.md).
+
+## Compile-time Checks
+
+These are errors: a value of the wrong kind (`int x = "hi";`), the wrong number of
+arguments, assigning to a `const`, reading or writing a private field from
+outside its class, a non-nullable return type whose function can reach its end (`main` is
+exempt; a nullable return type gets a warning), a duplicate `case`, and declaring a name
+twice in one scope.
+
+A nullable number (`int?`, `float?`, ...) can't be used as a plain one unless it is known
+not to be `nil` on that path:
+
+```hylian
+int? a = find();
+if (a == nil) { return 0; }
+return a + 1;               // ok: the nil path has returned
+```
+
+A test counts in the branch it guards (including the right side of `&&` and `||`, and
+`?:`), and so does assigning a non-nil value. Globals, statics, fields and variables whose
+address was taken are never narrowed: copy them to a local. Nullable strings and objects
+are not checked.
+
+Globals may have a computed initializer (`static array<int> g = [1, 2];`); it runs at the
+start of `main`. A `static` inside a function needs a constant.
 
 ## Parser Error Recovery
 

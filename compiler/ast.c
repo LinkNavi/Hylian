@@ -193,6 +193,7 @@ FieldNode *make_field(Type field_type, char *name, int is_public) {
     n->base.type = NODE_FIELD;
     zero_resolved_type(&n->base);
     n->field_type = field_type; n->name = strdup(name); n->is_public = is_public;
+    n->is_private = 0;
     return n;
 }
 
