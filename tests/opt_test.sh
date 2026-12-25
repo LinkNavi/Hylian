@@ -25,9 +25,10 @@ for src in "$ROOT"/tests/opt/*.hy; do
     name=$(basename "$src" .hy)
     for mode in opt noopt; do
         if [ $mode = noopt ]; then export HYLIAN_OPT=0; else unset HYLIAN_OPT; fi
-        if "$HY" "$src" --src-dir "$ROOT/stdlib" -o "$WORK/$name.o" >/dev/null 2>"$WORK/err" &&
+        flags=""; [ -f "${src%.hy}.flags" ] && flags=$(cat "${src%.hy}.flags")
+        if "$HY" "$src" $flags --src-dir "$ROOT/stdlib" -o "$WORK/$name.o" >/dev/null 2>"$WORK/err" &&
            gcc "$WORK/$name.o" "$WORK"/mem.o "$WORK"/runtime.o "$WORK"/array.o -o "$WORK/$name" -no-pie 2>>"$WORK/err" &&
-           diff <("$WORK/$name") "$ROOT/tests/opt/$name.expected" >"$WORK/diff"; then
+           diff <(timeout -s KILL 60 "$WORK/$name") "$ROOT/tests/opt/$name.expected" >"$WORK/diff"; then
             echo "  ✓ PASS  $name ($mode)"; PASS=$((PASS+1))
         else
             echo "  ✗ FAIL  $name ($mode)"; head -5 "$WORK/err" "$WORK/diff"; FAIL=$((FAIL+1))
@@ -35,6 +36,19 @@ for src in "$ROOT"/tests/opt/*.hy; do
     done
 done
 unset HYLIAN_OPT
+
+# a failed bounds check panics: message on stderr, exit status 1, nothing after it runs
+if "$HY" "$ROOT/tests/oob/panic.hy" --src-dir "$ROOT/stdlib" -o "$WORK/oob.o" >/dev/null 2>&1 &&
+   gcc "$WORK/oob.o" "$WORK"/mem.o "$WORK"/runtime.o "$WORK"/array.o -o "$WORK/oob" -no-pie; then
+    out=$("$WORK/oob" 2>"$WORK/oob.err"); rc=$?
+    if [ "$out" = "9" ] && [ $rc -eq 1 ] && grep -q "index out of bounds: the index is 4 but the length is 4" "$WORK/oob.err"; then
+        echo "  ✓ PASS  oob panic"; PASS=$((PASS+1))
+    else
+        echo "  ✗ FAIL  oob panic (rc=$rc out=$out)"; cat "$WORK/oob.err"; FAIL=$((FAIL+1))
+    fi
+else
+    echo "  ✗ FAIL  oob panic (build)"; FAIL=$((FAIL+1))
+fi
 
 COUNT="${1:-150}"
 if python3 "$ROOT/tests/opt_fuzz.py" "$COUNT" 1 >"$WORK/fuzz1" 2>&1 &&

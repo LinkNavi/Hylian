@@ -212,6 +212,7 @@ typedef struct {
     char *op;
     char *var_name;
     ASTNode *value;
+    ASTNode *overload; /* `x = x op value` when the operator is overloaded (set by typecheck) */
 } CompoundAssignNode;
 
 typedef struct {
@@ -226,6 +227,7 @@ typedef struct {
     char *op;
     ASTNode *left;
     ASTNode *right;
+    ASTNode *overload; /* call to Type_op_<name>(left, right) when the operator is overloaded (set by typecheck) */
 } BinaryOpNode;
 
 typedef struct {
@@ -234,6 +236,7 @@ typedef struct {
     ASTNode *operand;
     int postfix;
     int is_volatile; /* 1 if this deref is a volatile read */
+    ASTNode *overload; /* call to Type_op_neg(operand) when unary minus is overloaded (set by typecheck) */
 } UnaryOpNode;
 
 typedef struct {

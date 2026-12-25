@@ -426,6 +426,32 @@ static void emit_ctor_call(MIRFunc *fn, const IRModule *ir, const IRInstr *ins,
     mir_build_call(fn, ctor, cargs, n, mir_none());
 }
 
+
+/* 1 = a failed array bounds check panics (hylian_oob); 0 = the old behaviour, a read yields 0
+   and a write is skipped. Set by compiler.c (off for --freestanding / kernels, or --silent-oob). */
+int hy_oob_panic = 1;
+
+/* `if (idx >=u len) { hylian_oob(idx, len); return; }` - the call never returns; the RET after
+   it just gives the CFG no fallthrough. extra_int bit 0x100 marks the call cold so loop
+   hoisting does not treat it as a memory barrier. */
+static void emit_oob_check(MIRFunc *fn, MIRValue arr, MIRValue idx, int *next_synth_label) {
+    int lbl_ok = (*next_synth_label)++;
+    int len = mir_new_vreg(fn), ok = mir_new_vreg(fn);
+    MIRInstr *m = mir_emit(fn, MIR_ARR_LEN);
+    m->dest = mir_vreg(len, MIR_I64); m->src1 = arr;
+    m = mir_emit(fn, MIR_UCMP_LT);
+    m->dest = mir_vreg(ok, MIR_I64); m->src1 = idx; m->src2 = mir_vreg(len, MIR_I64);
+    m = mir_emit(fn, MIR_JMP_IF);
+    m->src1 = mir_vreg(ok, MIR_I64); m->dest = mir_label(lbl_ok);
+    MIRValue *args = malloc(2 * sizeof(MIRValue));
+    args[0] = idx; args[1] = mir_vreg(len, MIR_I64);
+    m = mir_build_call(fn, "hylian_oob", args, 2, mir_none());
+    m->extra_int |= 0x100;
+    mir_emit(fn, MIR_RET);
+    m = mir_emit(fn, MIR_LABEL);
+    m->dest = mir_label(lbl_ok);
+}
+
 int g_lower_errors = 0;
 int ir_to_mir_error_count(void) { return g_lower_errors; }
 
@@ -1024,13 +1050,15 @@ MIRModule *lower_ir_to_mir(const IRModule *ir) {
                match runtime/std/mem.c's signature - dropping src1 leaves
                the size in the pointer slot and garbage in the size slot. */
             MIRValue *args = malloc(2 * sizeof(MIRValue));
-            args[0] = lower_operand(&ins->src1, &env, mod, fn);
+            /* `new` comes from the collected heap so an object can outlive its creator;
+               the __arena__ operand is no longer used */
+            args[1] = mir_imm_int(0, MIR_I64);
             /* Size comes from the class layout, not from extra_int: lower.c
                never filled that in, so every `new` asked the arena for 0 bytes
                and then the constructor wrote fields past the end of it. */
-            args[1] = mir_imm_int(ast_class_byte_size(ir->classes, ir->class_count,
+            args[0] = mir_imm_int(ast_class_byte_size(ir->classes, ir->class_count,
                                                      ins->str_extra), MIR_I64);
-            mir_build_call(fn, "arena_alloc", args, 2, mir_vreg(ins->dest.temp_id, MIR_PTR));
+            mir_build_call(fn, "gc_alloc", args, 2, mir_vreg(ins->dest.temp_id, MIR_PTR));
             tenv_set_temp(&env, ins->dest.temp_id, MIR_PTR);
             emit_ctor_call(fn, ir, ins, &env, mod, ins->dest.temp_id);
             break;
@@ -1108,9 +1136,13 @@ MIRModule *lower_ir_to_mir(const IRModule *ir) {
                 break;
             }
             MIRValue res = mir_vreg(ins->str_extra2 ? mir_new_vreg(fn) : ins->dest.temp_id, MIR_I64);
-            int lbl_done = next_synth_label++;
-            int len = mir_new_vreg(fn), ok = mir_new_vreg(fn), data = mir_new_vreg(fn);
+            int data = mir_new_vreg(fn);
             MIRInstr *m;
+            if (hy_oob_panic) {
+                emit_oob_check(fn, arr, idx, &next_synth_label);
+            } else {
+            int lbl_done = next_synth_label++;
+            int len = mir_new_vreg(fn), ok = mir_new_vreg(fn);
             /* res = 0; if (idx <u len) res = data[idx];  - the zero default
                keeps the in-range path free of a jump around the fallback */
             m = mir_emit(fn, MIR_MOV);
@@ -1128,6 +1160,14 @@ MIRModule *lower_ir_to_mir(const IRModule *ir) {
             m->mem_scale = 8; m->mem_offset = 0; m->mem_cls = MIR_MEM_ARRAY_ELEM;
             m = mir_emit(fn, MIR_LABEL);
             m->dest = mir_label(lbl_done);
+            }
+            if (hy_oob_panic) {
+                m = mir_emit(fn, MIR_ARR_DATA);
+                m->dest = mir_vreg(data, MIR_PTR); m->src1 = arr;
+                m = mir_emit(fn, MIR_LOAD);
+                m->dest = res; m->src1 = mir_vreg(data, MIR_PTR); m->src2 = idx;
+                m->mem_scale = 8; m->mem_offset = 0; m->mem_cls = MIR_MEM_ARRAY_ELEM;
+            }
             tenv_set_temp(&env, ins->dest.temp_id, MIR_I64);
             if (ins->str_extra2) {
                 /* a float element was stored as its raw bits: reinterpret them */
@@ -1154,22 +1194,30 @@ MIRModule *lower_ir_to_mir(const IRModule *ir) {
                 break;
             }
             MIRValue sv = as_word(fn, sv0);
-            int lbl_done = next_synth_label++;
-            int len = mir_new_vreg(fn), ok = mir_new_vreg(fn), data = mir_new_vreg(fn);
+            int data = mir_new_vreg(fn);
             MIRInstr *m;
-            m = mir_emit(fn, MIR_ARR_LEN);
-            m->dest = mir_vreg(len, MIR_I64); m->src1 = arr;
-            m = mir_emit(fn, MIR_UCMP_LT);
-            m->dest = mir_vreg(ok, MIR_I64); m->src1 = idx; m->src2 = mir_vreg(len, MIR_I64);
-            m = mir_emit(fn, MIR_JMP_UNLESS);
-            m->src1 = mir_vreg(ok, MIR_I64); m->dest = mir_label(lbl_done);
+            int lbl_done = -1;
+            if (hy_oob_panic) {
+                emit_oob_check(fn, arr, idx, &next_synth_label);
+            } else {
+                lbl_done = next_synth_label++;
+                int len = mir_new_vreg(fn), ok = mir_new_vreg(fn);
+                m = mir_emit(fn, MIR_ARR_LEN);
+                m->dest = mir_vreg(len, MIR_I64); m->src1 = arr;
+                m = mir_emit(fn, MIR_UCMP_LT);
+                m->dest = mir_vreg(ok, MIR_I64); m->src1 = idx; m->src2 = mir_vreg(len, MIR_I64);
+                m = mir_emit(fn, MIR_JMP_UNLESS);
+                m->src1 = mir_vreg(ok, MIR_I64); m->dest = mir_label(lbl_done);
+            }
             m = mir_emit(fn, MIR_ARR_DATA);
             m->dest = mir_vreg(data, MIR_PTR); m->src1 = arr;
             m = mir_emit(fn, MIR_STORE);
             m->dest = mir_vreg(data, MIR_PTR); m->src1 = sv; m->src2 = idx;
             m->mem_scale = 8; m->mem_offset = 0; m->mem_cls = MIR_MEM_ARRAY_ELEM;
-            m = mir_emit(fn, MIR_LABEL);
-            m->dest = mir_label(lbl_done);
+            if (lbl_done >= 0) {
+                m = mir_emit(fn, MIR_LABEL);
+                m->dest = mir_label(lbl_done);
+            }
             break;
         }
 

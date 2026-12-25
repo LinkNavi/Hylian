@@ -405,6 +405,81 @@ static Type *tc_clone_type(const Type *t) {
 
 static Type infer_expr(ASTNode *node);
 
+/* Operator overloading. A binary operator on a struct/class value calls `Type_op_<name>(a, b)`;
+   `Type_op_<name>_<RightType>` is tried first, so one operator can take several right-hand
+   types. Unary minus calls `Type_op_neg(a)`. On a hit the call is built, type-checked and
+   stored in *slot, and its type is returned through *result. */
+static const char *tc_op_name(const char *op) {
+  static const char *const ops[][2] = {{"+","add"},{"-","sub"},{"*","mul"},{"/","div"},{"%","mod"},
+    {"==","eq"},{"!=","ne"},{"<","lt"},{">","gt"},{"<=","le"},{">=","ge"}};
+  for (size_t i = 0; i < sizeof ops / sizeof ops[0]; i++)
+    if (!strcmp(op, ops[i][0])) return ops[i][1];
+  return NULL;
+}
+
+static ASTNode *tc_build_call(ASTNode *at, const char *fname, ASTNode *a, ASTNode *b) {
+  FuncCallNode *call = make_func_call((char *)fname);
+  call->args = malloc(2 * sizeof(ASTNode *));
+  call->args[0] = a; call->args[1] = b; call->arg_count = b ? 2 : 1;
+  call->base.line = at->line; call->base.col = at->col;
+  return (ASTNode *)call;
+}
+
+static FuncInfo *tc_find_overload(Type left, Type right, const char *name, char *fname, size_t n) {
+  if (!name || left.kind != TYPE_SIMPLE || !left.name) return NULL;
+  FuncInfo *fi = NULL;
+  if (right.kind == TYPE_SIMPLE && right.name) {
+    snprintf(fname, n, "%s_op_%s_%s", left.name, name, right.name);
+    fi = func_lookup(fname);
+  }
+  if (!fi) {
+    snprintf(fname, n, "%s_op_%s", left.name, name);
+    fi = func_lookup(fname);
+  }
+  return fi;
+}
+
+static int tc_overload_call(BinaryOpNode *bn, Type left, Type right, Type *result) {
+  char fname[256];
+  FuncInfo *fi = tc_find_overload(left, right, tc_op_name(bn->op), fname, sizeof fname);
+  if (!fi) return 0;
+  if (fi->param_count != 2) { tc_error((ASTNode *)bn, "'%s' must take exactly 2 parameters", fname); return 0; }
+  bn->overload = tc_build_call((ASTNode *)bn, fname, bn->left, bn->right);
+  *result = infer_expr(bn->overload);
+  return 1;
+}
+
+/* `-x` on an overloaded type calls Type_op_neg(x). */
+static int tc_unary_overload(UnaryOpNode *un, Type operand, Type *result) {
+  char fname[256];
+  if (!un->op || strcmp(un->op, "-") || un->postfix) return 0;
+  FuncInfo *fi = tc_find_overload(operand, operand, "neg", fname, sizeof fname);
+  if (!fi || fi->param_count != 1) return 0;
+  un->overload = tc_build_call((ASTNode *)un, fname, un->operand, NULL);
+  *result = infer_expr(un->overload);
+  return 1;
+}
+
+/* `x += y` on an overloaded type becomes `x = x + y`. Call after ca->value is inferred. */
+static void tc_compound_overload(CompoundAssignNode *ca) {
+  char fname[256], op[4];
+  snprintf(op, sizeof op, "%s", ca->op);
+  op[strlen(op) - 1] = '\0';
+  IdentifierNode *id = make_identifier(ca->var_name);
+  id->base.line = ca->base.line; id->base.col = ca->base.col;
+  Type lt = infer_expr((ASTNode *)id);
+  if (!tc_find_overload(lt, ca->value->resolved_type, tc_op_name(op), fname, sizeof fname)) return;
+  BinaryOpNode *bin = make_binary_op(op, (ASTNode *)id, ca->value);
+  bin->base.line = ca->base.line; bin->base.col = ca->base.col;
+  infer_expr((ASTNode *)bin);
+  AssignNode *as = make_assign(ca->var_name, (ASTNode *)bin);
+  as->base.line = ca->base.line; as->base.col = ca->base.col;
+  infer_expr((ASTNode *)as);
+  ca->overload = (ASTNode *)as;
+}
+
+
+
 /* ── closures ────────────────────────────────────────────────────────────────
    `fn(int x) -> int { ... }`: the body is lifted into its own function; what it
    uses from the enclosing scopes is copied into the closure record when the
@@ -467,9 +542,9 @@ static Type tc_lambda(LambdaNode *ln) {
     if (declared) continue;
     Type *vt = scope_lookup(sc.uses[i]);
     if (!vt) continue;
-    if (vt->kind != TYPE_SIMPLE || tc_type_param_kind(vt) != 1) {
-      /* floats and arrays don't fit a record word */
-      tc_error((ASTNode *)ln, "a closure can't capture '%s' of type '%s' yet (only integers, pointers, strings and objects)",
+    if (vt->kind != TYPE_ARRAY && (vt->kind != TYPE_SIMPLE || tc_type_param_kind(vt) != 1)) {
+      /* floats don't fit a record word (an array is one pointer, captured like an object) */
+      tc_error((ASTNode *)ln, "a closure can't capture '%s' of type '%s' yet (only integers, pointers, strings, arrays and objects)",
                sc.uses[i], tc_type_display(vt));
       continue;
     }
@@ -792,6 +867,7 @@ static Type infer_expr(ASTNode *node) {
     Type right = infer_expr(bn->right);
     (void)right;
     const char *op = bn->op;
+    if (!bn->overload && tc_overload_call(bn, left, right, &result)) break;
     if (strcmp(op, "==") == 0 || strcmp(op, "!=") == 0 ||
         strcmp(op, "<") == 0 || strcmp(op, ">") == 0 || strcmp(op, "<=") == 0 ||
         strcmp(op, ">=") == 0 || strcmp(op, "&&") == 0 ||
@@ -838,6 +914,7 @@ static Type infer_expr(ASTNode *node) {
   case NODE_UNARY_OP: {
     UnaryOpNode *un = (UnaryOpNode *)node;
     Type operand = infer_expr(un->operand);
+    if (tc_unary_overload(un, operand, &result)) break;
     if (un->op && strcmp(un->op, "!") == 0)
       result = make_simple_type("bool", 0);
     else if (un->op && strcmp(un->op, "addrof") == 0) {
@@ -940,6 +1017,11 @@ static Type infer_expr(ASTNode *node) {
     } else if (fc->name && strcmp(fc->name, "Err") == 0) {
 
       result = make_simple_type("Error", 0);
+    } else if (fc->name && strcmp(fc->name, "gc_alloc") == 0) {
+      /* the garbage-collected heap in mem.hy (always linked): gc_alloc(size, noscan) -> usize */
+      result = make_simple_type("usize", 0);
+    } else if (fc->name && strcmp(fc->name, "gc_free") == 0) {
+      result = make_simple_type("void", 0);
     } else if (fc->name && strcmp(fc->name, "panic") == 0) {
       result = make_simple_type("void", 0);
     } else if (fc->name && strcmp(fc->name, "print") == 0) {
@@ -1324,6 +1406,7 @@ static Type infer_expr(ASTNode *node) {
   case NODE_COMPOUND_ASSIGN: {
     CompoundAssignNode *ca = (CompoundAssignNode *)node;
     result = infer_expr(ca->value);
+    tc_compound_overload(ca);
     break;
   }
 
@@ -1427,6 +1510,7 @@ static void infer_stmt(ASTNode *node) {
   case NODE_COMPOUND_ASSIGN: {
     CompoundAssignNode *ca = (CompoundAssignNode *)node;
     infer_expr(ca->value);
+    tc_compound_overload(ca);
     break;
   }
 

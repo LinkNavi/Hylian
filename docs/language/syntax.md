@@ -420,6 +420,27 @@ Player p = new Player("Bob", 100);
 Point origin = Point { x: 0, y: 0 };
 ```
 
+## Operator Overloading
+
+A binary operator on a struct or class value calls a plain function named
+`<Type>_op_<name>` taking the two operands. Unary `-` calls `<Type>_op_neg`, and `x += y`
+(also `-=`, `*=`, ...) becomes `x = x + y`:
+
+```hylian
+struct V { float x; float y; }
+V V_op_add(V a, V b)       { return V { x: a.x + b.x, y: a.y + b.y }; }
+V V_op_mul_float(V a, float k) { return V { x: a.x * k, y: a.y * k }; }
+V V_op_mul_V(V a, V b)     { return V { x: a.x * b.x, y: a.y * b.y }; }
+V V_op_neg(V a)            { return V { x: 0.0 - a.x, y: 0.0 - a.y }; }
+
+V c = -a + b * 2.0;
+c += a;
+```
+
+Names: `add sub mul div mod eq ne lt gt le ge` for `+ - * / % == != < > <= >=`. The left operand's
+type picks the function; `Type_op_<name>_<RightType>` is tried first, then `Type_op_<name>`, so one
+operator can take several right-hand types. Operands of a generic struct/class are not supported yet.
+
 ## Enums
 
 ```hylian

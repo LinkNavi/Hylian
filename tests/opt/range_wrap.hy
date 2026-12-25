@@ -34,8 +34,8 @@ int fib(int n) {
     return fib(n - 1) + fib(n - 2);
 }
 int pick(int a, int b) {
-    if (a < b) { return a; }
-    int t = pick(b, a - 1) + pick(a - 2, b);
+    if (a < 2) { return b; }
+    int t = pick(a - 1, b + a) + pick(a - 2, b);
     return t + 1;
 }
 // x / 2^k only inside the arm where x % 2^k == 0, and also outside it
@@ -51,7 +51,7 @@ Error? main() {
     println(grows());
     println(neg_start());
     println(fib(20));
-    println(pick(9, 3));
+    println(pick(12, 3));
     for (int x = -9; x <= 9; x++) { println(halve(x)); }
     int best = 0;
     for (int n = 1; n < 3000; n++) {

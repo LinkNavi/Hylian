@@ -280,7 +280,7 @@ CompoundAssignNode *make_compound_assign(char *op, char *name, ASTNode *value) {
     CompoundAssignNode *n = malloc(sizeof(CompoundAssignNode));
     n->base.type = NODE_COMPOUND_ASSIGN;
     zero_resolved_type(&n->base);
-    n->op = strdup(op); n->var_name = strdup(name); n->value = value;
+    n->op = strdup(op); n->var_name = strdup(name); n->value = value; n->overload = NULL;
     return n;
 }
 
@@ -296,7 +296,7 @@ BinaryOpNode *make_binary_op(char *op, ASTNode *left, ASTNode *right) {
     BinaryOpNode *n = malloc(sizeof(BinaryOpNode));
     n->base.type = NODE_BINARY_OP;
     zero_resolved_type(&n->base);
-    n->op = strdup(op); n->left = left; n->right = right;
+    n->op = strdup(op); n->left = left; n->right = right; n->overload = NULL;
     return n;
 }
 
@@ -304,7 +304,7 @@ UnaryOpNode *make_unary_op(char *op, ASTNode *operand, int postfix) {
     UnaryOpNode *n = malloc(sizeof(UnaryOpNode));
     n->base.type = NODE_UNARY_OP;
     zero_resolved_type(&n->base);
-    n->op = strdup(op); n->operand = operand; n->postfix = postfix;
+    n->op = strdup(op); n->operand = operand; n->postfix = postfix; n->overload = NULL;
     return n;
 }
 

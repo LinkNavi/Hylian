@@ -354,6 +354,7 @@ static ASTNode *clone_node(ASTNode *n, const Sub *sub) {
         CLONE(BinaryOpNode);
         c->left = clone_node(c->left, sub);
         c->right = clone_node(c->right, sub);
+        c->overload = NULL;
         /* cast<T>(x) / x as T keep T as a string literal on the right */
         if (c->op && !strcmp(c->op, "cast") && c->right && c->right->type == NODE_LITERAL &&
             ((LiteralNode *)c->right)->lit_type == LIT_STRING) {
@@ -364,7 +365,7 @@ static ASTNode *clone_node(ASTNode *n, const Sub *sub) {
         }
         return (ASTNode *)c;
     }
-    case NODE_UNARY_OP: { CLONE(UnaryOpNode); c->operand = clone_node(c->operand, sub); return (ASTNode *)c; }
+    case NODE_UNARY_OP: { CLONE(UnaryOpNode); c->operand = clone_node(c->operand, sub); c->overload = NULL; return (ASTNode *)c; }
     case NODE_LITERAL: case NODE_IDENTIFIER: case NODE_BREAK: case NODE_CONTINUE:
     case NODE_ASM_BLOCK: case NODE_ENUM: case NODE_INTERP_STRING: case NODE_TEMP_REF:
     case NODE_INCLUDE: case NODE_CPP_INCLUDE: {
@@ -472,7 +473,7 @@ static ASTNode *clone_node(ASTNode *n, const Sub *sub) {
         return (ASTNode *)c;
     }
     case NODE_ASSIGN: { CLONE(AssignNode); c->value = clone_node(c->value, sub); return (ASTNode *)c; }
-    case NODE_COMPOUND_ASSIGN: { CLONE(CompoundAssignNode); c->value = clone_node(c->value, sub); return (ASTNode *)c; }
+    case NODE_COMPOUND_ASSIGN: { CLONE(CompoundAssignNode); c->value = clone_node(c->value, sub); c->overload = NULL; return (ASTNode *)c; }
     case NODE_ARRAY_LITERAL: { CLONE(ArrayLiteralNode); c->elements = clone_list(c->elements, c->elem_count, sub); return (ASTNode *)c; }
     case NODE_INDEX: {
         CLONE(IndexNode);

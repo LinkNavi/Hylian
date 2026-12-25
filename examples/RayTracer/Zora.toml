@@ -1,0 +1,8 @@
+[project]
+name = "raytracer"
+version = "0.1.0"
+
+[target.raytracer]
+type = "bin"
+# Hylian follows the include{} graph from the entry file.
+sources = ["src/main.hy"]

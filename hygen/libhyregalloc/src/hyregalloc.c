@@ -385,7 +385,7 @@ static Interval *compute_intervals(const MIRFunc *fn, const CFG *cfg, const Live
        call executes) does NOT count - only a call the value has to survive. */
     int *calls_before = calloc(fn->count + 1, sizeof(int));
     for (int i = 0; i < fn->count; i++)
-        calls_before[i + 1] = calls_before[i] + (op_clobbers_caller_saved(fn->instrs[i].op) ? 1 : 0);
+        calls_before[i + 1] = calls_before[i] + (op_clobbers_caller_saved(fn->instrs[i].op) && !(fn->instrs[i].op == MIR_CALL && (fn->instrs[i].extra_int & 0x100)) ? 1 : 0);
 
     /* prefix counts of instructions clobbering each integer register */
     int nregs = target->num_int_regs > 32 ? 32 : target->num_int_regs;
@@ -393,7 +393,7 @@ static Interval *compute_intervals(const MIRFunc *fn, const CFG *cfg, const Live
     if (target->clobber_mask && nregs > 0) {
         clob_prefix = calloc((size_t)(fn->count + 1) * nregs, sizeof(int));
         for (int i = 0; i < fn->count; i++) {
-            unsigned m = target->clobber_mask(&fn->instrs[i]);
+            unsigned m = (fn->instrs[i].op == MIR_CALL && (fn->instrs[i].extra_int & 0x100)) ? 0 : target->clobber_mask(&fn->instrs[i]);   /* cold noreturn call: nothing live survives it */
             for (int r = 0; r < nregs; r++)
                 clob_prefix[(size_t)(i + 1) * nregs + r] = clob_prefix[(size_t)i * nregs + r] + ((m >> r) & 1);
         }

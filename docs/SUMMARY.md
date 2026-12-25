@@ -19,6 +19,8 @@
 - [Kernel Development Guide](language/kernel.md)
   - Freestanding/kernel mode, bare-metal examples
 - [Termina Backend](language/termina-backend.md)
+- [Editor Setup: Neovim](language/editor-setup.md)
+  - Install the language server and tree-sitter highlighting with `hylian.nvim`
 - [Intrinsics: Before/After Comparison](examples/intrinsics_comparison.md)
 
 # Standard Library

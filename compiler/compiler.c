@@ -13,6 +13,7 @@
 #include "diag.h"
 
 
+extern int hy_oob_panic;
 extern int  yyparse(void);
 extern void yyrestart(FILE *f);
 extern int  yylineno;
@@ -223,7 +224,7 @@ int main(int argc, char **argv) {
     const char *src_dir     = ".";
     const char *target      = "linux";
     int dump_ir = 0;
-    int freestanding = 0;
+    int freestanding = 0, silent_oob = 0;
 
     /* Parse arguments:
          hylian <input.hy>
@@ -252,11 +253,13 @@ int main(int argc, char **argv) {
             dump_ir = 1;
         } else if (strcmp(argv[i], "--freestanding") == 0) {
             freestanding = 1;
+        } else if (strcmp(argv[i], "--silent-oob") == 0) {
+            silent_oob = 1;
         } else if (argv[i][0] != '-') {
             input_file = argv[i];
         } else {
             fprintf(stderr, "hylian: unknown option '%s'\n", argv[i]);
-            fprintf(stderr, "usage: hylian <input.hy> [-o output.o] [--src-dir dir] [--target linux|macos|windows|limine] [--dump-ir] [--freestanding]\n");
+            fprintf(stderr, "usage: hylian <input.hy> [-o output.o] [--src-dir dir] [--target linux|macos|windows|limine] [--dump-ir] [--freestanding] [--silent-oob]\n");
             return 1;
         }
     }
@@ -287,6 +290,8 @@ int main(int argc, char **argv) {
         return 1;
     }
 
+    /* a failed bounds check panics, except where there is no runtime to call (kernels) */
+    hy_oob_panic = !(silent_oob || freestanding || strcmp(target, "limine") == 0 || strcmp(target, "termina") == 0);
     IRModule *mod = lower_program(program);
     if (dump_ir) {
         fprintf(stderr, "=== IR before optimization ===\n");

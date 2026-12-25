@@ -26,9 +26,11 @@ fine anywhere inside an expression, which is the only place it's useful.
 
 A `class` local holds its object directly rather than a pointer to a heap block, so
 `cast<MyClass>(raw_alloc(n))` does not give you a heap object that survives being returned
-from a function. `new` objects are fine; the stdlib modules that need a heap-allocated
-handle (`map`, `bytes` buffers) use an opaque `usize` pointing at a raw
-word block instead.
+from a function. `new` objects do: they come from the garbage-collected heap, so they can be
+returned, stored in globals and outlive the function that made them. What is still missing is a
+class field of its own class (or of a cycle of classes): a class-typed field is stored inline,
+so `class Node { Node next; }` has no finite size. Stdlib handles that need to be recursive
+(`map`, `bytes` buffers) still use an opaque `usize`.
 
 ### A range loop's end is re-evaluated each iteration
 
@@ -109,3 +111,9 @@ typed pointer is wanted. An indirect call that returns a struct by value works f
 - `tree-sitter-hylian/` (the packaged copy under `lsp/`) is not kept in step with
   `lsp/grammar/grammar.js`; `tests/grammar_drift.sh` checks the compiler, the LSP and
   `lsp/grammar`.
+
+## Found while writing `examples/RayTracer`
+
+- `for (x in arr)` over an `array<Struct>` yields zeroed elements; index it (`arr[i]`) instead.
+- An array literal of structs returned from a function loses its element data; build it in the caller.
+- A class constructor that takes a struct argument (`S(V c) { center = c; }`) hangs at run time.

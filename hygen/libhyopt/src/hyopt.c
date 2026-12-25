@@ -3113,7 +3113,10 @@ static int licm_loop(MIRFunc *fn, Dom *d, Loop *lp, const Live *lv) {
             MIRValue *dv = def_of(ins);
             if (dv) defs[dv->vreg]++;
             switch (ins->op) {
-            case MIR_CALL: case MIR_SYSCALL: case MIR_MEMSET: case MIR_MEMCPY: case MIR_ASM_TEXT:
+            case MIR_CALL:
+                if (!(ins->extra_int & 0x100)) has_call = 1;   /* a cold noreturn call (bounds panic) is no barrier */
+                break;
+            case MIR_SYSCALL: case MIR_MEMSET: case MIR_MEMCPY: case MIR_ASM_TEXT:
             case MIR_ASM_RAW: case MIR_OUTB: case MIR_OUTW: case MIR_HLT: case MIR_STI: case MIR_CLI:
             case MIR_INB: case MIR_INW:
                 has_call = 1; break;
@@ -3571,6 +3574,313 @@ static int shrink_wrap_prep(MIRFunc *fn) {
     return 1;
 }
 
+/* ----------------------------------------------------------------------
+ *  Freeing arrays that never escape
+ * ----------------------------------------------------------------------
+ * Arrays are heap objects ({len,cap,data} header + data block, see stdlib/array.hy) and nothing
+ * used to free them. Here a function's allocation sites are traced through copies, ARR_DATA and
+ * header loads (the "alias set" S of a root pointer). If no member of S ever leaves the function -
+ * not stored, not returned, not passed to a callee that might keep it - the array is dead after
+ * the last use of S, and a hylian_array_free is inserted there on every path (after the last use in
+ * a block, or at the top of a successor the array does not reach). Callees are trusted only if
+ * they are the runtime's array primitives or functions of this module whose summary says the
+ * parameter is not kept; a function that returns a fresh array (every return is an array it
+ * allocated and nothing else kept) makes its callers the owners. Anything unclear leaks, as before. */
+
+static int find_func(const MIRModule *mod, const char *name);
+typedef struct { int nfn; unsigned char *fresh; unsigned *keeps; unsigned *retp; } ArrSum;   /* retp: bit i = every return is an alias of param i (or nil) */   /* keeps: bit i = param i may be retained */
+
+enum { ESC_NONE = 0, ESC_RET = 1, ESC_OTHER = 2 };
+
+static int arr_prim_arg0(const char *c) {
+    return c && (!strcmp(c, "hylian_array_push") || !strcmp(c, "hylian_array_pop") ||
+                 !strcmp(c, "hylian_array_get") || !strcmp(c, "hylian_array_set"));
+}
+
+/* grow S from `root`; returns ESC_* flags. inS must be zeroed by the caller. */
+static int arr_alias_set(MIRModule *mod, MIRFunc *fn, const int *ndef, ArrSum *sum, int root, unsigned char *inS) {
+    int n = fn->count, esc = 0, changed = 1;
+    inS[root] = 1;
+    #define INS(v) ((v).kind == MIRV_VREG && inS[(v).vreg])
+    while (changed && !(esc & ESC_OTHER)) {
+        changed = 0;
+        for (int i = 0; i < n && !(esc & ESC_OTHER); i++) {
+            MIRInstr *q = &fn->instrs[i];
+            int in1 = INS(q->src1), in2 = INS(q->src2), ind = q->dest.kind == MIRV_VREG && inS[q->dest.vreg];
+            int ina = 0;
+            for (int a = 0; a < q->arg_count; a++) if (INS(q->args[a])) ina = 1;
+            switch (q->op) {
+            case MIR_NOP: case MIR_LABEL: case MIR_JMP: break;
+            case MIR_MOV:
+                if (in1) {
+                    if (q->dest.kind != MIRV_VREG || ndef[q->dest.vreg] != 1) esc |= ESC_OTHER;
+                    else if (!inS[q->dest.vreg]) { inS[q->dest.vreg] = 1; changed = 1; }
+                }
+                break;
+            case MIR_ARR_LEN: break;
+            case MIR_ARR_DATA:
+                if (in1) {
+                    if (q->dest.kind != MIRV_VREG || ndef[q->dest.vreg] != 1) esc |= ESC_OTHER;
+                    else if (!inS[q->dest.vreg]) { inS[q->dest.vreg] = 1; changed = 1; }
+                }
+                break;
+            case MIR_LOAD:
+                if (in2) esc |= ESC_OTHER;
+                else if (in1 && q->mem_offset == 16 && q->mem_scale == 0) {
+                    if (q->dest.kind != MIRV_VREG || ndef[q->dest.vreg] != 1) esc |= ESC_OTHER;
+                    else if (!inS[q->dest.vreg]) { inS[q->dest.vreg] = 1; changed = 1; }
+                }
+                break;
+            case MIR_STORE:
+                if (in1 || in2) esc |= ESC_OTHER;       /* the array itself is being stored */
+                break;
+            case MIR_CMP_EQ: case MIR_CMP_NE: case MIR_UCMP_LT: case MIR_UCMP_LE: case MIR_UCMP_GT: case MIR_UCMP_GE:
+                break;
+            case MIR_RET:
+                if (in1) esc |= ESC_RET;
+                break;
+            case MIR_CALL: {
+                if (!ina && !in1) break;
+                if (!q->callee) { esc |= ESC_OTHER; break; }
+                int g = find_func(mod, q->callee);
+                for (int a = 0; a < q->arg_count; a++) {
+                    if (!INS(q->args[a])) continue;
+                    int ok = (a == 0 && arr_prim_arg0(q->callee));
+                    if (!ok && g >= 0 && a < 31 && sum && !(sum->keeps[g] >> a & 1) && mod->funcs[g]->param_count > a) ok = 1;
+                    if (!ok) { esc |= ESC_OTHER; continue; }
+                    /* the callee hands its argument back: the result is another name for the array */
+                    if (g >= 0 && a < 31 && sum && (sum->retp[g] >> a & 1)) {
+                        if (q->dest.kind != MIRV_VREG || ndef[q->dest.vreg] != 1) esc |= ESC_OTHER;
+                        else if (!inS[q->dest.vreg]) { inS[q->dest.vreg] = 1; changed = 1; }
+                    }
+                }
+                break;
+            }
+            default:
+                if (in1 || in2 || ind || ina) {
+                    /* a plain definition (dest only) is not a use */
+                    if (in1 || in2 || ina) esc |= ESC_OTHER;
+                }
+                break;
+            }
+        }
+    }
+    #undef INS
+    return esc;
+}
+
+static int arr_is_alloc(MIRModule *mod, const MIRInstr *q, const ArrSum *sum) {
+    if (q->op != MIR_CALL || !q->callee || q->dest.kind != MIRV_VREG) return 0;
+    if (!strcmp(q->callee, "hylian_array_alloc") || !strcmp(q->callee, "hylian_array_zeros")) return 1;
+    int g = find_func(mod, q->callee);
+    return g >= 0 && sum && sum->fresh[g];
+}
+
+/* function summaries: which parameters may be retained, and whether the result is a fresh array */
+static void arr_summarize(MIRModule *mod, ArrSum *sum) {
+    int nf = mod->func_count;
+    for (int round = 0; round < 6; round++) {
+        int changed = 0;
+        for (int f = 0; f < nf; f++) {
+            MIRFunc *fn = mod->funcs[f];
+            if (fn->is_naked || has_asm(fn) || fn->count == 0) continue;
+            int nv = max_vreg(fn);
+            int *ndef = calloc(nv + 1, sizeof(int));
+            for (int i = 0; i < fn->count; i++) { MIRValue *d = def_of(&fn->instrs[i]); if (d) ndef[d->vreg]++; }
+            unsigned char *inS = calloc(nv + 1, 1);
+            /* parameters: kept, or handed back, or neither */
+            unsigned keeps = ~0u, retc = 0;
+            unsigned char *pset = calloc(nv + 1, 1);
+            for (int i = 0; i < fn->count; i++) {
+                MIRInstr *q = &fn->instrs[i];
+                if (q->op != MIR_GETPARAM || q->dest.kind != MIRV_VREG || is_f(q->dest.type)) continue;
+                int pi = q->extra_int;
+                if (pi < 0 || pi >= 31 || ndef[q->dest.vreg] != 1) continue;
+                memset(inS, 0, nv + 1);
+                int e = arr_alias_set(mod, fn, ndef, sum, q->dest.vreg, inS);
+                if (e == ESC_NONE) keeps &= ~(1u << pi);
+                else if (e == ESC_RET) { retc |= 1u << pi; for (int v = 0; v <= nv; v++) if (inS[v]) pset[v] = 1; }
+            }
+            unsigned retp = 0;
+            if (retc) {
+                int okr = 1, anyv = 0;
+                for (int i = 0; i < fn->count && okr; i++) {
+                    MIRInstr *q = &fn->instrs[i];
+                    if (q->op != MIR_RET) continue;
+                    if (q->src1.kind == MIRV_VREG) { if (!pset[q->src1.vreg]) okr = 0; else anyv = 1; }
+                    else if (!(q->src1.kind == MIRV_IMM_INT && q->src1.imm_int == 0)) okr = 0;
+                }
+                if (okr && anyv) { retp = retc; keeps &= ~retc; }
+            }
+            free(pset);
+            /* fresh result: every `ret v` returns a (possibly nil) array this function allocated */
+            int fresh = 0, nrets = 0, bad = 0;
+            unsigned char *union_ok = calloc(nv + 1, 1);
+            for (int i = 0; i < fn->count; i++) {
+                MIRInstr *q = &fn->instrs[i];
+                if (!arr_is_alloc(mod, q, sum) || ndef[q->dest.vreg] != 1) continue;
+                memset(inS, 0, nv + 1);
+                int e = arr_alias_set(mod, fn, ndef, sum, q->dest.vreg, inS);
+                if (e & ESC_OTHER) continue;
+                for (int v = 0; v <= nv; v++) if (inS[v]) union_ok[v] = 1;
+            }
+            for (int i = 0; i < fn->count && !bad; i++) {
+                MIRInstr *q = &fn->instrs[i];
+                if (q->op != MIR_RET) continue;
+                nrets++;
+                if (q->src1.kind == MIRV_VREG ? !union_ok[q->src1.vreg] : !(q->src1.kind == MIRV_IMM_INT && q->src1.imm_int == 0)) bad = 1;
+            }
+            fresh = nrets > 0 && !bad && fn->param_count >= 0;
+            if (fresh) {   /* at least one real array return */
+                int any = 0;
+                for (int i = 0; i < fn->count; i++)
+                    if (fn->instrs[i].op == MIR_RET && fn->instrs[i].src1.kind == MIRV_VREG) any = 1;
+                fresh = any;
+            }
+            if (sum->keeps[f] != keeps) { sum->keeps[f] = keeps; changed = 1; }
+            if (sum->retp[f] != retp) { sum->retp[f] = retp; changed = 1; }
+            if (sum->fresh[f] != fresh) { sum->fresh[f] = (unsigned char)fresh; changed = 1; }
+            free(ndef); free(inS); free(union_ok);
+        }
+        if (!changed) break;
+    }
+}
+
+static int hylian_free_call_instr(MIRInstr *out, int vreg) {
+    MIRInstr c; memset(&c, 0, sizeof c);
+    c.op = MIR_CALL; c.dest = mir_none(); c.src1 = mir_none(); c.src2 = mir_none();
+    { static const char nm[] = "hylian_array_free"; char *cp = malloc(sizeof nm); memcpy(cp, nm, sizeof nm); c.callee = cp; }
+    c.args = malloc(sizeof(MIRValue)); c.args[0] = mir_vreg(vreg, MIR_PTR); c.arg_count = 1;
+    *out = c;
+    return 1;
+}
+
+static int free_dead_arrays(MIRModule *mod, MIRFunc *fn, ArrSum *sum) {
+    if (fn->is_naked || has_asm(fn) || fn->count == 0) return 0;
+    int is_main = !strcmp(fn->name, "main");
+    int n = fn->count, nv = max_vreg(fn);
+    int *ndef = calloc(nv + 1, sizeof(int));
+    for (int i = 0; i < n; i++) { MIRValue *d = def_of(&fn->instrs[i]); if (d) ndef[d->vreg]++; }
+    int nroots = 0;
+    for (int i = 0; i < n; i++) if (arr_is_alloc(mod, &fn->instrs[i], sum) && ndef[fn->instrs[i].dest.vreg] == 1) nroots++;
+    if (!nroots) { free(ndef); return 0; }
+    Cfg cfg = build_cfg(fn);
+    if ((size_t)cfg.n * BS_WORDS(nv) > BITSET_BUDGET) { cfg_free(&cfg); free(ndef); return 0; }
+    Live lv = compute_live(fn, &cfg, nv);
+    int W = lv.words;
+    InstrBuf *before = calloc(n + 1, sizeof(InstrBuf)), *after = calloc(n + 1, sizeof(InstrBuf));
+    unsigned char *inS = calloc(nv + 1, 1);
+    int *npred = calloc(cfg.n + 1, sizeof(int)), *pstart = calloc(cfg.n + 2, sizeof(int)), *plist, *pfill = calloc(cfg.n + 1, sizeof(int));
+    for (int b = 0; b < cfg.n; b++) for (int k = 0; k < cfg.b[b].nsucc; k++) npred[cfg.b[b].succ[k]]++;
+    for (int b = 0; b < cfg.n; b++) pstart[b + 1] = pstart[b] + npred[b];
+    plist = malloc((pstart[cfg.n] + 1) * sizeof(int));
+    for (int b = 0; b < cfg.n; b++) for (int k = 0; k < cfg.b[b].nsucc; k++) { int sb_ = cfg.b[b].succ[k]; plist[pstart[sb_] + pfill[sb_]++] = b; }
+    unsigned char *edge_done = calloc(cfg.n + 1, 1);
+    int inserted = 0;
+    for (int ri = 0; ri < n; ri++) {
+        MIRInstr *ra = &fn->instrs[ri];
+        if (!arr_is_alloc(mod, ra, sum) || ndef[ra->dest.vreg] != 1) continue;
+        int root = ra->dest.vreg;
+        memset(inS, 0, nv + 1);
+        { int e_ = arr_alias_set(mod, fn, ndef, sum, root, inS); if (getenv("HYLIAN_ARR_DEBUG")) fprintf(stderr, "[arrfree] %s root v%d esc=%d\n", fn->name, root, e_); if (e_ != ESC_NONE) continue; }
+        /* plan: collect insertion points, abandon the array if any path cannot be covered */
+        int plan_n = 0, plan_cap = 16, fail = 0;
+        memset(edge_done, 0, cfg.n + 1);
+        struct { int idx, after; } *plan = malloc(plan_cap * sizeof *plan);
+        #define ADDPLAN(I, A) do { if (plan_n == plan_cap) { plan_cap *= 2; plan = realloc(plan, plan_cap * sizeof *plan); } plan[plan_n].idx = (I); plan[plan_n].after = (A); plan_n++; } while (0)
+        for (int b = 0; b < cfg.n && !fail; b++) {
+            const Word *lin = lv.live_in + (size_t)b * W, *lout = lv.live_out + (size_t)b * W;
+            int live_in = 0, live_out = 0;
+            for (int v = 0; v <= nv && !(live_in && live_out); v++)
+                if (inS[v]) { if (bs_get(lin, v)) live_in = 1; if (bs_get(lout, v)) live_out = 1; }
+            /* last instruction in the block touching S */
+            int last = -1;
+            for (int i = cfg.b[b].end - 1; i >= cfg.b[b].start && last < 0; i--) {
+                MIRInstr *q = &fn->instrs[i];
+                MIRValue *d = def_of(q);
+                if (d && inS[d->vreg]) last = i;
+                else {
+                    int hit = 0;
+                    if (q->src1.kind == MIRV_VREG && inS[q->src1.vreg]) hit = 1;
+                    if (q->src2.kind == MIRV_VREG && inS[q->src2.vreg]) hit = 1;
+                    if (q->dest.kind == MIRV_VREG && inS[q->dest.vreg]) hit = 1;
+                    for (int a = 0; a < q->arg_count; a++) if (q->args[a].kind == MIRV_VREG && inS[q->args[a].vreg]) hit = 1;
+                    if (hit) last = i;
+                }
+            }
+            if (!live_out) {
+                if (last >= 0) {
+                    MIRInstr *q = &fn->instrs[last];
+                    if (q->op == MIR_RET) { ADDPLAN(last, 0); }
+                    else if (is_terminator(q->op)) { ADDPLAN(last, 0); }
+                    else { ADDPLAN(last, 1); }
+                } else if (live_in) fail = 1;     /* cannot happen; refuse if it does */
+            } else {
+                for (int k = 0; k < cfg.b[b].nsucc; k++) {
+                    int sb = cfg.b[b].succ[k];
+                    const Word *sin = lv.live_in + (size_t)sb * W;
+                    int s_live = 0;
+                    for (int v = 0; v <= nv && !s_live; v++) if (inS[v] && bs_get(sin, v)) s_live = 1;
+                    if (s_live) continue;
+                    /* the array dies on the edge b -> sb. Free once at the top of sb, which is only
+                       right if it dies on every edge into sb */
+                    if (edge_done[sb]) continue;
+                    edge_done[sb] = 1;
+                    {
+                        int allp = 1;
+                        for (int pi = pstart[sb]; pi < pstart[sb + 1] && allp; pi++) {
+                            const Word *plo = lv.live_out + (size_t)plist[pi] * W;
+                            int pl = 0;
+                            for (int v = 0; v <= nv && !pl; v++) if (inS[v] && bs_get(plo, v)) pl = 1;
+                            if (!pl) allp = 0;
+                        }
+                        if (!allp) { fail = 1; break; }
+                    }
+                    int st = cfg.b[sb].start;
+                    /* a panic block (cold call + ret) does not need the free */
+                    int cold = 0;
+                    for (int i = st; i < cfg.b[sb].end; i++)
+                        if (fn->instrs[i].op == MIR_CALL && (fn->instrs[i].extra_int & 0x100)) cold = 1;
+                    if (cold) continue;
+                    if (fn->instrs[st].op == MIR_LABEL) ADDPLAN(st, 1); else ADDPLAN(st, 0);
+                }
+            }
+        }
+        #undef ADDPLAN
+        if (!fail && is_main) {
+            /* main runs once: a free that would only run as the process exits is wasted code */
+            int in_loop_free = 0;
+            for (int k = 0; k < plan_n; k++) {
+                const Blk *pb = &cfg.b[cfg.ib[plan[k].idx]];
+                if (fn->instrs[pb->end - 1].op != MIR_RET) in_loop_free = 1;
+            }
+            if (!in_loop_free) fail = 1;
+        }
+        if (!fail) {
+            for (int k = 0; k < plan_n; k++) {
+                MIRInstr c; hylian_free_call_instr(&c, root);
+                ib_push(plan[k].after ? &after[plan[k].idx] : &before[plan[k].idx], c);
+                inserted++;
+            }
+        }
+        free(plan);
+    }
+    free(inS); free(npred); free(pstart); free(plist); free(pfill); free(edge_done);
+    live_free(&lv); cfg_free(&cfg);
+    if (inserted) {
+        InstrBuf out = {0};
+        for (int i = 0; i < n; i++) {
+            for (int k = 0; k < before[i].n; k++) ib_push(&out, before[i].v[k]);
+            ib_push(&out, fn->instrs[i]);
+            for (int k = 0; k < after[i].n; k++) ib_push(&out, after[i].v[k]);
+        }
+        free(fn->instrs); fn->instrs = out.v; fn->count = out.n; fn->cap = out.cap;
+    }
+    for (int i = 0; i <= n; i++) { free(before[i].v); free(after[i].v); }
+    free(before); free(after); free(ndef);
+    return inserted;
+}
+
 /* ======================================================================
  *  Inlining (within one module)
  * ====================================================================== */
@@ -3798,6 +4108,13 @@ void hyopt_module(MIRModule *mod) {
         }
     }
     free(color); free(order); free(info);
+    if (!pass_off("arrfree") && !getenv("HYLIAN_NO_ARRFREE")) {
+        ArrSum sum = { nf, calloc(nf, 1), calloc(nf, sizeof(unsigned)), calloc(nf, sizeof(unsigned)) };
+        for (int f = 0; f < nf; f++) sum.keeps[f] = ~0u;
+        arr_summarize(mod, &sum);
+        for (int f = 0; f < nf; f++) free_dead_arrays(mod, mod->funcs[f], &sum);
+        free(sum.fresh); free(sum.keeps); free(sum.retp);
+    }
     if (!pass_off("shrinkwrap"))
         for (int f = 0; f < nf; f++)
             if (!mod->funcs[f]->is_naked && !has_asm(mod->funcs[f])) shrink_wrap_prep(mod->funcs[f]);

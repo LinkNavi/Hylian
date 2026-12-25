@@ -66,8 +66,8 @@ usize hylian_array_alloc(int hint) {
     int cap = hint;
     if (cap < ARRAY_MIN_CAP) { cap = ARRAY_MIN_CAP; }
 
-    usize header = _arr_raw_alloc(ARRAY_HEADER_SIZE);
-    usize data = _arr_raw_alloc(cap * ARRAY_ELEM_SIZE);
+    usize header = gc_alloc(ARRAY_HEADER_SIZE, 0);
+    usize data = gc_alloc(cap * ARRAY_ELEM_SIZE, 0);
 
     _arr_store(header, cast<usize>(0));
     _arr_store(header + cast<usize>(8), cast<usize>(cap));
@@ -86,15 +86,15 @@ usize hylian_array_zeros(int n) {
     return header;
 }
 
-// hylian_array_free: release an array's storage. Not emitted by the compiler
-// (arrays currently live for the life of the process), but needed by any code
-// that builds a lot of short-lived arrays and wants the memory back.
+// hylian_array_free: release an array's storage to the pools. The compiler calls it for
+// local arrays that provably never escape the function (see free_dead_arrays in
+// hygen/libhyopt); arrays that escape are not freed.
 void hylian_array_free(usize arr) {
     if (arr == cast<usize>(0)) { return; }
     usize cap = _arr_load(arr + cast<usize>(8));
     usize data = _arr_load(arr + cast<usize>(16));
-    _arr_raw_free(data, cast<int>(cap) * ARRAY_ELEM_SIZE);
-    _arr_raw_free(arr, ARRAY_HEADER_SIZE);
+    gc_free(data);
+    gc_free(arr);
 }
 
 // _arr_grow: make room for at least `needed` elements, doubling each time so
@@ -110,7 +110,7 @@ void _arr_grow(usize arr, int needed) {
     }
 
     usize old_data = _arr_load(arr + cast<usize>(16));
-    usize new_data = _arr_raw_alloc(new_cap * ARRAY_ELEM_SIZE);
+    usize new_data = gc_alloc(new_cap * ARRAY_ELEM_SIZE, 0);
 
     usize len = _arr_load(arr);
     int i = 0;
@@ -120,7 +120,7 @@ void _arr_grow(usize arr, int needed) {
         i += 1;
     }
 
-    _arr_raw_free(old_data, cast<int>(cap) * ARRAY_ELEM_SIZE);
+    gc_free(old_data);
     _arr_store(arr + cast<usize>(16), new_data);
     _arr_store(arr + cast<usize>(8), cast<usize>(new_cap));
 }

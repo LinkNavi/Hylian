@@ -137,20 +137,8 @@ static int _str_pool_ptr = 0;
 static int _str_pool_end = 0;
 
 usize hylian_str_alloc(int n) {
-    int need = (n + 8) / 8 * 8;
-    if (need > 32768) {
-        // big strings get their own mapping
-        return cast<usize>(syscall(9, 0, need, 3, 34, -1, 0));
-    }
-    if (_str_pool_ptr == 0 || _str_pool_ptr + need > _str_pool_end) {
-        int chunk = 65536;
-        int base = syscall(9, 0, chunk, 3, 34, -1, 0);
-        _str_pool_ptr = base;
-        _str_pool_end = base + chunk;
-    }
-    usize p = cast<usize>(_str_pool_ptr);
-    _str_pool_ptr = _str_pool_ptr + need;
-    return p;
+    // strings hold no pointers: noscan, so the collector never searches their bytes
+    return gc_alloc(n + 1, 1);
 }
 
 int _rt_strlen(usize s) {
@@ -303,6 +291,23 @@ usize hylian_str_from_float(float x) {
     int n = hylian_float_to_str(x, out, 47);
     _rt_put(out, n, 0);
     return out;
+}
+
+// _rt_err: write a NUL-terminated string to stderr.
+void _rt_err(usize s) {
+    int n = _rt_strlen(s);
+    if (n > 0) { syscall(1, 2, cast<int>(s), n); }
+}
+
+// hylian_oob: what a failed array bounds check calls (never returns). Same exit path
+// as panic: message on stderr, status 1.
+void hylian_oob(int idx, int len) {
+    _rt_err(cast<usize>("panic: index out of bounds: the index is "));
+    _rt_err(hylian_str_from_int(idx));
+    _rt_err(cast<usize>(" but the length is "));
+    _rt_err(hylian_str_from_int(len));
+    _rt_err(cast<usize>("\n"));
+    syscall(231, 1);
 }
 
 // hylian_panic: what `panic("msg")` compiles to. Writes "panic: msg" plus a

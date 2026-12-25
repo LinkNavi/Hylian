@@ -538,7 +538,7 @@ def run_one(seed, tmp, rt):
     bad = []
     for label, env in (("opt", {}), ("noopt", {"HYLIAN_OPT": "0"})):
         o = os.path.join(tmp, "f%d_%s.o" % (seed, label)); exe = o[:-2]
-        r = sh("%s %s --src-dir %s -o %s" % (HYLIAN, hy, STD, o), env)
+        r = sh("%s %s --silent-oob --src-dir %s -o %s" % (HYLIAN, hy, STD, o), env)  # generated programs index out of range on purpose
         if r.returncode != 0:
             bad.append((label, "compile failed: " + (r.stderr or r.stdout)[-300:])); continue
         r = sh("gcc %s %s -o %s -no-pie" % (o, rt, exe))

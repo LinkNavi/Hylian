@@ -32,12 +32,21 @@ echo "${last:+lsp-v$last}${last:-none} -> $tag"
 git tag "$tag"
 git push -q origin "$tag"
 
-echo "waiting for CI to attach hylian-lsp-linux-x64.tar.gz ..."
-for _ in $(seq 60); do
-  gh release view "$tag" --json assets -q '.assets[].name' 2>/dev/null | grep -qx hylian-lsp-linux-x64.tar.gz && break
+echo "waiting for CI ($tag) ..."
+asset=hylian-lsp-linux-x64.tar.gz
+for _ in $(seq 90); do
+  gh release view "$tag" --json assets -q '.assets[].name' 2>/dev/null | grep -qx "$asset" && break
+  # fail fast: the run for this tag finished without producing a release
+  read -r st con id < <(gh run list --workflow lsp-release.yml --branch "$tag" --limit 1 \
+    --json status,conclusion,databaseId -q '.[0] | "\(.status) \(.conclusion) \(.databaseId)"' 2>/dev/null || true)
+  if [[ "${st:-}" == completed && "${con:-}" != success ]]; then
+    echo "CI $con; registry NOT bumped. Logs: gh run view $id --log-failed" >&2
+    echo "Tag $tag is pushed; to retry: git push origin :refs/tags/$tag && git tag -d $tag" >&2
+    exit 1
+  fi
   sleep 10
 done
-gh release view "$tag" --json assets -q '.assets[].name' | grep -qx hylian-lsp-linux-x64.tar.gz \
+gh release view "$tag" --json assets -q '.assets[].name' | grep -qx "$asset" \
   || { echo "release asset never appeared; registry NOT bumped (tag $tag is pushed)" >&2; exit 1; }
 
 sed -i "s|\(pkg:github/LinkNavi/Hylian@\)lsp-v[0-9.]*|\1$tag|" "$reg/packages/hylian-lsp/package.yaml"

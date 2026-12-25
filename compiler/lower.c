@@ -1301,6 +1301,7 @@ static int lower_expr(ASTNode *node, LowerState *s) {
     case NODE_BINARY_OP: {
         BinaryOpNode *bin = (BinaryOpNode *)node;
         const char *op = bin->op;
+        if (bin->overload) return lower_expr(bin->overload, s);
 
         /* Short-circuit && */
         if (strcmp(op, "&&") == 0) {
@@ -1376,6 +1377,16 @@ static int lower_expr(ASTNode *node, LowerState *s) {
                                 : (bin->left && bin->left->resolved_type.name
                                    && bin->left->resolved_type.name[0]
                                    ? bin->left->resolved_type.name : NULL);
+            /* A store through a pointer to a narrow integer writes exactly that many bytes,
+               whatever the value's own type is: `*(uint8*)p = 0` stores one byte, not the eight
+               an untyped literal 0 would. */
+            if (bin->left && bin->left->resolved_type.kind == TYPE_RAWPTR &&
+                bin->left->resolved_type.elem_type_count == 1) {
+                const Type *pt = &bin->left->resolved_type.elem_types[0];
+                static const char *narrow[] = {"int8", "uint8", "int16", "uint16", "int32", "uint32", "bool", NULL};
+                for (int k = 0; pt->kind == TYPE_SIMPLE && pt->name && narrow[k]; k++)
+                    if (!strcmp(pt->name, narrow[k])) { vtype = narrow[k]; break; }
+            }
             if (vtype)
                 ins->str_extra = strdup(vtype);
             if (!ins->str_extra)
@@ -1509,6 +1520,7 @@ static int lower_expr(ASTNode *node, LowerState *s) {
 
     case NODE_UNARY_OP: {
         UnaryOpNode *un = (UnaryOpNode *)node;
+    if (un->overload) return lower_expr(un->overload, s);
     if (strcmp(un->op, "addrof") == 0) {
         int t = alloc_temp(s);
         IRInstr *ins = ir_emit(s->mod, IR_ADDROF);
@@ -2476,15 +2488,9 @@ static int lower_expr(ASTNode *node, LowerState *s) {
             ins->arg_count = nargs;
         } else {
             /* Normal path — allocate from the function's implicit arena */
-            s->arena_used = 1;
-            int t_aptr = alloc_temp(s);
-            IRInstr *addrof = ir_emit(s->mod, IR_ADDROF);
-            addrof->dest      = irop_temp(t_aptr);
-            addrof->str_extra = strdup("__arena__");
-
+            /* Normal path: the collected heap (see ir_to_mir.c), so the object may escape */
             IRInstr *ins   = ir_emit(s->mod, IR_ARENA_ALLOC);
             ins->dest      = irop_temp(t);
-            ins->src1      = irop_temp(t_aptr); /* arena pointer */
             ins->str_extra = strdup(nn->class_name);
             ins->args      = arg_ops;
             ins->arg_count = nargs;
@@ -2885,6 +2891,7 @@ static void lower_stmt(ASTNode *node, LowerState *s) {
 
     case NODE_COMPOUND_ASSIGN: {
         CompoundAssignNode *ca = (CompoundAssignNode *)node;
+        if (ca->overload) { lower_stmt(ca->overload, s); break; }
         /* `x += n;` on an implicit field: load the field, combine, store back. */
         if (lower_is_self_field(s, ca->var_name)) {
             int tcur = lower_load_self_field(s, ca->var_name);
@@ -3382,6 +3389,7 @@ static int is_arena_bootstrap_fn(const char *name) {
         "_mem_raw_alloc", "_mem_raw_free",
         "hylian_multi_alloc", "hylian_closure_alloc", "hylian_clo_set", "hylian_clo_get", "hylian_make_err", "Error_message", "Error_code",
         "_arr_raw_alloc", "_arr_raw_free", "_arr_load", "_arr_store",
+        "_arr_class", "_arr_bump", "_arr_data_alloc", "_arr_data_free", "_arr_hdr_alloc", "hylian_oob", "_rt_err",
         "hylian_array_alloc", "hylian_array_free", "_arr_grow", "hylian_array_zeros",
         "hylian_array_push", "hylian_array_pop",
         "hylian_array_get", "hylian_array_set",
@@ -3393,6 +3401,8 @@ static int is_arena_bootstrap_fn(const char *name) {
     };
     for (int i = 0; names[i]; i++)
         if (strcmp(name, names[i]) == 0) return 1;
+    /* the collector in mem.hy: gc_alloc, gc_free and the _gc_* helpers */
+    if (strncmp(name, "gc_", 3) == 0 || strncmp(name, "_gc_", 4) == 0) return 1;
     return 0;
 }
 
