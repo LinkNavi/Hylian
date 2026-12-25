@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # ─────────────────────────────────────────────────────────────────────────────
-# install.sh — Hylian toolchain installer
+# devInstall.sh — Hylian toolchain installer
 #
 # Installs:
 #   /usr/local/bin/hylian               — compiler binary
@@ -10,11 +10,11 @@
 
 #
 # Usage:
-#   ./install.sh               Install (may prompt for sudo)
-#   ./install.sh --uninstall   Remove everything installed by this script
-#   ./install.sh --prefix DIR  Install under DIR instead of /usr/local
-#   ./install.sh --no-build    Skip building; use existing ./hylian binary
-#   ./install.sh --verbose     Print every command before running it
+#   ./devInstall.sh               Install (may prompt for sudo)
+#   ./devInstall.sh --uninstall   Remove everything installed by this script
+#   ./devInstall.sh --prefix DIR  Install under DIR instead of /usr/local
+#   ./devInstall.sh --no-build    Skip building; use existing ./hylian binary
+#   ./devInstall.sh --verbose     Print every command before running it
 # ─────────────────────────────────────────────────────────────────────────────
 
 set -e
