@@ -65,3 +65,12 @@ int main() {
     return 0;
 }
 ```
+
+## append_file
+
+```hylian
+Error? e = append_file("log.txt", "started\n");
+if (e) { println(e.message()); }
+```
+
+Adds to the end of the file, creating it if needed.

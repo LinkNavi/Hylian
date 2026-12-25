@@ -134,6 +134,10 @@ expect "missing vendor interface stops at once" \
 $'include { vendors.nope, }\nint main() { return nope(); }\n' \
 "cannot open vendor interface for 'vendors.nope'"
 
+expect "structs cannot be ordered with <" \
+$'struct P { int a; }\nint main() { P x; P y; if (x < y) { return 1; } return 0; }\n' \
+"cannot order 'P' values"
+
 expect "undefined variable suggests the closest name" \
 $'int main() {\n    int total = 1;\n    return totl;\n}\n' \
 "hint: did you mean 'total'?"

@@ -1076,6 +1076,15 @@ static Type infer_expr(ASTNode *node) {
       tc_need_value(bn->left);
       tc_need_value(bn->right);
     }
+    if ((!strcmp(op, "<") || !strcmp(op, ">") || !strcmp(op, "<=") || !strcmp(op, ">=")) &&
+        left.kind == TYPE_SIMPLE && left.name) {
+      /* it would compare the two addresses */
+      for (int i = 0; i < field_count; i++)
+        if (!strcmp(fields[i].class_name, left.name)) {
+          tc_error(node, "cannot order '%s' values with '%s' (to sort them, use sort_by)", left.name, op);
+          break;
+        }
+    }
     if (strcmp(op, "==") == 0 || strcmp(op, "!=") == 0 ||
         strcmp(op, "<") == 0 || strcmp(op, ">") == 0 || strcmp(op, "<=") == 0 ||
         strcmp(op, ">=") == 0 || strcmp(op, "&&") == 0 ||
@@ -1532,6 +1541,8 @@ static Type infer_expr(ASTNode *node) {
       if (strcmp(mc->method, "push") == 0 || strcmp(mc->method, "pop") == 0 ||
           strcmp(mc->method, "len") == 0 || strcmp(mc->method, "cap") == 0) {
         result = make_simple_type("int", 0);
+        if (!strcmp(mc->method, "pop") && obj_type.elem_type_count > 0)
+          result = obj_type.elem_types[0];
       } else {
         tc_error(node, "no method '%s' on type '%s'", mc->method,
                  type_name(obj_type));

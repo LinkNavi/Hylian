@@ -212,6 +212,7 @@ static int  lower_ptr_plus(LowerState *s, int base, int off);
 static int  lower_object_base_ptr(ASTNode *obj, LowerState *s);
 static int  lower_is_value_struct(LowerState *s, const Type *t);
 static void lower_emit_memcpy(LowerState *s, int tdst, int tsrc, int size);
+static int lower_stored_value(ASTNode *e, LowerState *s);
 static int  lower_is_struct_param(LowerState *s, const char *name);
 static int  lower_expr(ASTNode *node, LowerState *s);
 static void lower_stmt(ASTNode *node, LowerState *s);
@@ -679,6 +680,23 @@ static int lower_struct_value_addr(ASTNode *e, LowerState *s) {
 }
 
 /* memcpy `size` bytes from the address in temp `tsrc` to the address in temp `tdst` */
+/* A value about to be kept in an array. Arrays hold one word per element, so a
+   struct is stored as a pointer to its own heap copy: the array never points
+   into a stack frame, and later changes to the source don't show through. */
+static int lower_call_named(LowerState *s, const char *fn, int *args, int nargs);
+static int lower_stored_value(ASTNode *e, LowerState *s) {
+    if (!lower_is_value_struct(s, &e->resolved_type)) return lower_expr(e, s);
+    int size = ast_class_byte_size(s->mod->classes, s->mod->class_count, e->resolved_type.name);
+    int tsrc = lower_struct_value_addr(e, s);
+    int tsize = alloc_temp(s);
+    IRInstr *c = ir_emit(s->mod, IR_CONST_INT);
+    c->dest = irop_temp(tsize);
+    c->src1 = irop_const_int(size);
+    int tbox = lower_call_named(s, "hylian_closure_alloc", &tsize, 1);
+    lower_emit_memcpy(s, tbox, tsrc, size);
+    return tbox;
+}
+
 static void lower_emit_memcpy(LowerState *s, int tdst, int tsrc, int size) {
     int tcount = alloc_temp(s);
     IRInstr *cn = ir_emit(s->mod, IR_CONST_INT);
@@ -1399,6 +1417,25 @@ static int lower_expr(ASTNode *node, LowerState *s) {
                 ins->arg_count = 2;
                 return t2;
             }
+        }
+
+        /* String ordering compares the bytes, not the two addresses:
+           `a < b` is `hylian_str_cmp(a, b) < 0`. */
+        if ((op[0] == '<' || op[0] == '>') && op[1] != op[0] &&
+            bin->left && bin->left->resolved_type.name && !strcmp(bin->left->resolved_type.name, "str") &&
+            bin->right && bin->right->resolved_type.name && !strcmp(bin->right->resolved_type.name, "str")) {
+            int args[2];
+            args[0] = lower_expr(bin->left, s);
+            args[1] = lower_expr(bin->right, s);
+            int tcmp = lower_call_named(s, "hylian_str_cmp", args, 2);
+            int tzero = alloc_temp(s);
+            IRInstr *z = ir_emit(s->mod, IR_CONST_INT);
+            z->dest = irop_temp(tzero); z->src1 = irop_const_int(0);
+            int tres = alloc_temp(s);
+            IRInstr *c = ir_emit(s->mod, !strcmp(op, "<") ? IR_LT : !strcmp(op, "<=") ? IR_LE :
+                                         !strcmp(op, ">") ? IR_GT : IR_GE);
+            c->dest = irop_temp(tres); c->src1 = irop_temp(tcmp); c->src2 = irop_temp(tzero);
+            return tres;
         }
 
         /* String equality: `==`/`!=` between two str operands is NOT a
@@ -2214,7 +2251,7 @@ static int lower_expr(ASTNode *node, LowerState *s) {
             char *arr_name = (mc->object->type == NODE_IDENTIFIER)
                              ? strdup(((IdentifierNode *)mc->object)->name) : NULL;
             int tobj = lower_expr(mc->object, s);
-            int tval = lower_expr(mc->args[0], s);
+            int tval = lower_stored_value(mc->args[0], s);
             IRInstr *ins = ir_emit(s->mod, IR_ARRAY_PUSH);
             ins->dest      = irop_temp(t);
             ins->src1      = irop_temp(tobj);
@@ -2465,7 +2502,7 @@ static int lower_expr(ASTNode *node, LowerState *s) {
         if (al->elem_count > 0) {
             elem_ops = malloc(al->elem_count * sizeof(IROperand));
             for (int i = 0; i < al->elem_count; i++)
-                elem_ops[i] = irop_temp(lower_expr(al->elements[i], s));
+                elem_ops[i] = irop_temp(lower_stored_value(al->elements[i], s));
         }
         IRInstr *ins = ir_emit(s->mod, IR_ARRAY_INIT);
         ins->dest      = irop_temp(t);
@@ -3034,7 +3071,7 @@ static void lower_stmt(ASTNode *node, LowerState *s) {
             tobj = lower_expr(ia->object, s);
         }
         int tidx = lower_expr(ia->index, s);
-        int tval = lower_expr(ia->value, s);
+        int tval = is_flat_store ? lower_expr(ia->value, s) : lower_stored_value(ia->value, s);
         IRInstr *ins   = ir_emit(s->mod, IR_ARRAY_STORE);
         ins->src1      = irop_temp(tobj);
         ins->src2      = irop_temp(tidx);
@@ -3432,7 +3469,7 @@ static int is_arena_bootstrap_fn(const char *name) {
         "hylian_array_push", "hylian_array_pop",
         "hylian_array_get", "hylian_array_set",
         "hylian_print", "hylian_println", "hylian_int_to_str",
-        "hylian_str_alloc", "_rt_strlen", "hylian_str_concat", "hylian_str_eq", "hylian_str_from_int",
+        "hylian_str_alloc", "_rt_strlen", "hylian_str_concat", "hylian_str_eq", "hylian_str_cmp", "hylian_str_from_int",
         "hylian_str_from_bool", "_rt_put", "hylian_float_to_str", "hylian_str_from_float",
         "hylian_panic",
         NULL

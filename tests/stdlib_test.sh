@@ -122,6 +122,8 @@ run opoverload ""
 run checks ""
 run extern ""
 run layout ""
+run struct_array ""
+run everyday "" HYLIAN_TEST_VAR=hello=world
 run ffi_float "-lm"
 run ffi_nested ""
 run math ""

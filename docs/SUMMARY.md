@@ -31,6 +31,9 @@
 - [mem](stdlib/mem.md) — the arena allocator backing `new` (always linked)
 - [runtime](stdlib/runtime.md) — builtins behind the `print`/`println` syntax (always linked)
 - [math](stdlib/math.md) — integer and float math
+- [slices](stdlib/slices.md) — sorting and searching arrays
+- [rand](stdlib/rand.md) — random numbers
+- [os.env](stdlib/os.env.md) — environment variables
 - [assert](stdlib/assert.md) — runtime assertions
 - [bytes](stdlib/bytes.md) — binary-safe byte buffers
 - [map](stdlib/map.md) — string-keyed hash map

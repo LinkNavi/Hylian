@@ -12,6 +12,9 @@ resolves to `stdlib/os/fs.hy` on disk).
 | [`mem`](mem.md) | The arena allocator backing `new` — always linked |
 | [`runtime`](runtime.md) | Builtins behind the `print`/`println` syntax — always linked |
 | [`math`](math.md) | Integer and float math (`min`, `sqrt`, `sin`, `pow`, ...) |
+| [`slices`](slices.md) | Sort, search and reverse arrays |
+| [`rand`](rand.md) | Random numbers and shuffling |
+| [`os.env`](os.env.md) | Environment variables |
 | [`assert`](assert.md) | `assert`, `assert_eq` — exit with a message on failure |
 | [`bytes`](bytes.md) | Length-carrying byte buffers (binary-safe), growable `Buffer` |
 | [`map`](map.md) | String-keyed hash map |

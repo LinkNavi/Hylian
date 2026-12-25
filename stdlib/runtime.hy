@@ -201,6 +201,25 @@ int hylian_str_eq(usize a, usize b) {
     return 1;
 }
 
+// <0, 0 or >0 as a sorts before, the same as, or after b (byte order; nil first).
+int hylian_str_cmp(usize a, usize b) {
+    if (a == b) { return 0; }
+    if (a == cast<usize>(0)) { return 0 - 1; }
+    if (b == cast<usize>(0)) { return 1; }
+    int i = 0;
+    while (true) {
+        uint8 ca; uint8 cb;
+        unsafe {
+            *uint8 pa = cast<*uint8>(a + cast<usize>(i)); ca = *pa;
+            *uint8 pb = cast<*uint8>(b + cast<usize>(i)); cb = *pb;
+        }
+        int d = cast<int>(ca) - cast<int>(cb);
+        if (d != 0 || cast<int>(ca) == 0) { return d; }
+        i = i + 1;
+    }
+    return 0;
+}
+
 usize hylian_str_from_int(int v) {
     usize out = hylian_str_alloc(32);
     int n = hylian_int_to_str(v, out, 31);

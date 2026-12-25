@@ -323,3 +323,15 @@ bool mkdir_p(str path) {
     mkdir(path, 493); // 0755
     return is_dir(path);
 }
+
+// append_file: add `content` to the end of the file, creating it if needed.
+//   Error? e = append_file("log.txt", "started\n");
+Error? append_file(str path, str content) {
+    int fd = open(path, O_WRONLY + O_CREAT + 1024, 420); // 1024 = O_APPEND, 420 = 0644
+    if (fd < 0) { return Err("cannot open file for appending", 0 - fd); }
+    int len = length(content);
+    int n = write(fd, content, len);
+    close(fd);
+    if (n != len) { return Err("could not write the whole string"); }
+    return nil;
+}
